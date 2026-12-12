@@ -17,6 +17,18 @@
 //            POST /api/system/reboot — перезагрузка из интерфейса.
 //   - /api/rs485/status дополнен полем timeout.
 // Все REST-обработчики этапов 2-3 сохранены без изменений формата.
+//
+// Fix2 (этап 5):
+//   - GET  /api/wifi         — {enabled, ssid} для чекбокса "Включить Wi-Fi"
+//   - GET  /api/modules      — {rs485, onewire} флаги модулей (NVS)
+//   - POST /api/modules      — сохранить флаги (вкладки RS485/1-WIRE, ребут)
+//   - POST /api/channel_mqtt — иконка MQTT выхода (HA-дискавери "диммер")
+//   - POST /api/button_mqtt  — иконка MQTT кнопки (binary_sensor в HA)
+//   - GET  /api/onewire      — шины/датчики DS18B20 (GPIO47/48/17/40)
+//   - POST /api/onewire/scan — повторный поиск датчиков
+//   - /api/status +: mqtt_ch[], btn_mqtt[], modules{}, wifi_en, ha_prefix, dev_id
+//   - /api/buttons +: name, prev_event, channels[]; события "hold" (было long)
+//   - /api/mqtt    +: prefix (префикс автодискавери Home Assistant)
 // ============================================
 
 #include <stdio.h>
@@ -40,12 +52,14 @@
 #include "mqtt_manager.h"
 #include "automation.h"
 #include "rs485_manager.h"
+#include "modules.h"          // <-- Fix2: флаги модулей RS485/1-WIRE + MQTT-иконки
+#include "onewire_manager.h"  // <-- Fix2: 1-Wire DS18B20
 
 static const char *TAG = "WEBSERVER";
 static httpd_handle_t server = NULL;
 static dm4_status_t *g_status = NULL;
 
-#define DM4_FW_VERSION "DM4 4.0"
+#define DM4_FW_VERSION "DM4 4.1"
 
 #include "webserver_pages.h"   // <-- ЭТАП 4: SPA-интерфейс (PAGE_MAIN)
 
@@ -111,6 +125,7 @@ static void form_field(const char *buf, const char *key, char *out, size_t out_s
 
 // ============================================
 // ОБРАБОТЧИК POST /setup — Wi-Fi (форма, ответ JSON)
+// Fix2: поле wifi_enabled=on/off — чекбокс "Включить Wi-Fi".
 // ============================================
 static esp_err_t setup_post_handler(httpd_req_t *req) {
     ESP_LOGI(TAG, ">>> POST %s", req->uri);
@@ -128,15 +143,188 @@ static esp_err_t setup_post_handler(httpd_req_t *req) {
     form_field(buf, "ssid", ssid, sizeof(ssid));
     form_field(buf, "pass", pass, sizeof(pass));
 
-    ESP_LOGI(TAG, "SSID: '%s' (пароль скрыт)", ssid);
+    // чекбокс "Включить Wi-Fi": форма всегда шлёт on/off
+    bool wifi_en = (strstr(buf, "wifi_enabled=on") != NULL);
 
-    if (strlen(ssid) == 0) {
+    ESP_LOGI(TAG, "SSID: '%s' (пароль скрыт), wifi_enabled=%d", ssid, wifi_en);
+
+    if (strlen(ssid) > 0) {
+        wifi_apply_credentials(ssid, pass);
+    } else if (wifi_en && !wifi_is_enabled()) {
+        // пустой SSID и Wi-Fi выключен — подключаться не к чему
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "SSID is empty");
         return ESP_OK;
     }
 
-    wifi_apply_credentials(ssid, pass);
+    wifi_set_enabled(wifi_en);
 
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
+    return ESP_OK;
+}
+
+// ============================================
+// Fix2: GET /api/wifi — текущие настройки Wi-Fi для формы
+// ============================================
+static esp_err_t wifi_api_get_handler(httpd_req_t *req) {
+    char ssid[32] = {0};
+    char pass[8] = {0};
+    wifi_load_credentials(ssid, sizeof(ssid), pass, sizeof(pass));
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    cJSON_AddBoolToObject(root, "enabled", wifi_is_enabled());
+    cJSON_AddStringToObject(root, "ssid", ssid);
+
+    char *out = cJSON_Print(root);
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, out, strlen(out));
+    free(out);
+    return ESP_OK;
+}
+
+// ============================================
+// Fix2: GET/POST /api/modules — включение модулей RS485 и 1-WIRE.
+// Применяются ТОЛЬКО после перезагрузки (вкладки RS485 / 1-WIRE).
+// ============================================
+static esp_err_t modules_api_get_handler(httpd_req_t *req) {
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    cJSON_AddBoolToObject(root, "rs485", modules_rs485_enabled());
+    cJSON_AddBoolToObject(root, "onewire", modules_onewire_enabled());
+
+    char *out = cJSON_Print(root);
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, out, strlen(out));
+    free(out);
+    return ESP_OK;
+}
+
+static esp_err_t modules_api_post_handler(httpd_req_t *req) {
+    ESP_LOGI(TAG, ">>> POST %s", req->uri);
+
+    char buf[128] = {0};
+    int ret = httpd_req_recv(req, buf, sizeof(buf) - 1);
+    if (ret <= 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid body");
+        return ESP_FAIL;
+    }
+
+    cJSON *root = cJSON_Parse(buf);
+    if (!root) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+        return ESP_FAIL;
+    }
+
+    cJSON *j;
+    j = cJSON_GetObjectItem(root, "rs485");
+    if (j && cJSON_IsBool(j)) modules_set_rs485(cJSON_IsTrue(j));
+    j = cJSON_GetObjectItem(root, "onewire");
+    if (j && cJSON_IsBool(j)) modules_set_onewire(cJSON_IsTrue(j));
+
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, "{\"status\":\"ok\",\"reboot_required\":true}");
+    return ESP_OK;
+}
+
+// ============================================
+// Fix2: POST /api/channel_mqtt — иконка MQTT на выходе
+// {"channel":0,"enabled":true} — publish/remove discovery (диммер в HA)
+// ============================================
+static esp_err_t channel_mqtt_post_handler(httpd_req_t *req) {
+    ESP_LOGI(TAG, ">>> POST %s", req->uri);
+
+    char buf[96] = {0};
+    int ret = httpd_req_recv(req, buf, sizeof(buf) - 1);
+    if (ret <= 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid body");
+        return ESP_FAIL;
+    }
+
+    cJSON *root = cJSON_Parse(buf);
+    if (!root) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+        return ESP_FAIL;
+    }
+
+    cJSON *ch_j = cJSON_GetObjectItem(root, "channel");
+    cJSON *en_j = cJSON_GetObjectItem(root, "enabled");
+    if (!cJSON_IsNumber(ch_j) || ch_j->valueint < 0 || ch_j->valueint > 3 || !cJSON_IsBool(en_j)) {
+        cJSON_Delete(root);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad fields");
+        return ESP_FAIL;
+    }
+
+    int ch = ch_j->valueint;
+    bool en = cJSON_IsTrue(en_j);
+    modules_set_ch_mqtt(ch, en);
+
+    if (mqtt_manager_is_connected()) {
+        if (en) {
+            mqtt_manager_publish_channel_discovery(ch);
+            if (g_status) mqtt_manager_publish_channel_state(ch, g_status->brightness[ch]);
+        } else {
+            mqtt_manager_remove_channel_discovery(ch);
+        }
+    }
+
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
+    return ESP_OK;
+}
+
+// ============================================
+// Fix2: POST /api/button_mqtt — иконка MQTT у BTN1..BTN4
+// {"button":0,"enabled":true} — publish/remove discovery (binary_sensor)
+// ============================================
+static esp_err_t button_mqtt_post_handler(httpd_req_t *req) {
+    ESP_LOGI(TAG, ">>> POST %s", req->uri);
+
+    char buf[96] = {0};
+    int ret = httpd_req_recv(req, buf, sizeof(buf) - 1);
+    if (ret <= 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid body");
+        return ESP_FAIL;
+    }
+
+    cJSON *root = cJSON_Parse(buf);
+    if (!root) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+        return ESP_FAIL;
+    }
+
+    cJSON *b_j = cJSON_GetObjectItem(root, "button");
+    cJSON *en_j = cJSON_GetObjectItem(root, "enabled");
+    if (!cJSON_IsNumber(b_j) || b_j->valueint < 0 || b_j->valueint > 3 || !cJSON_IsBool(en_j)) {
+        cJSON_Delete(root);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad fields");
+        return ESP_FAIL;
+    }
+
+    int btn = b_j->valueint;
+    bool en = cJSON_IsTrue(en_j);
+    modules_set_btn_mqtt(btn, en);
+
+    if (mqtt_manager_is_connected()) {
+        if (en) {
+            mqtt_manager_publish_button_discovery(btn);
+            if (g_status) mqtt_manager_publish_button_state(btn, g_status->button_state[btn]);
+        } else {
+            mqtt_manager_remove_button_discovery(btn);
+        }
+    }
+
+    cJSON_Delete(root);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
     return ESP_OK;
@@ -179,6 +367,12 @@ static esp_err_t settings_post_handler(httpd_req_t *req) {
     form_field(buf, "device_name", tmp, sizeof(tmp));
     strncpy(settings.device_name, tmp, sizeof(settings.device_name) - 1);
     if (settings.device_name[0] == '\0') strcpy(settings.device_name, "DM4");
+
+    // Fix2: префикс автодискавери Home Assistant (по умолчанию homeassistant)
+    form_field(buf, "mqtt_prefix", tmp, sizeof(tmp));
+    strncpy(settings.prefix, tmp, sizeof(settings.prefix) - 1);
+    settings.prefix[sizeof(settings.prefix) - 1] = '\0';
+    if (settings.prefix[0] == '\0') strcpy(settings.prefix, "homeassistant");
 
     mqtt_manager_apply_settings(&settings);
 
@@ -277,6 +471,22 @@ static esp_err_t status_get_handler(httpd_req_t *req) {
     mqtt_settings_t s;
     mqtt_manager_get_settings(&s);
     cJSON_AddStringToObject(root, "name", s.device_name);
+
+    // Fix2: флаги для интерфейса (иконки MQTT, модули, Wi-Fi, префикс HA)
+    cJSON *mqtt_ch = cJSON_AddArrayToObject(root, "mqtt_ch");
+    for (int i = 0; i < 4; i++) {
+        cJSON_AddItemToArray(mqtt_ch, cJSON_CreateBool(modules_ch_mqtt_enabled(i)));
+    }
+    cJSON *btn_mqtt = cJSON_AddArrayToObject(root, "btn_mqtt");
+    for (int i = 0; i < 4; i++) {
+        cJSON_AddItemToArray(btn_mqtt, cJSON_CreateBool(modules_btn_mqtt_enabled(i)));
+    }
+    cJSON *mods = cJSON_AddObjectToObject(root, "modules");
+    cJSON_AddBoolToObject(mods, "rs485", modules_rs485_enabled());
+    cJSON_AddBoolToObject(mods, "onewire", modules_onewire_enabled());
+    cJSON_AddBoolToObject(root, "wifi_en", wifi_is_enabled());
+    cJSON_AddStringToObject(root, "ha_prefix", s.prefix);
+    cJSON_AddStringToObject(root, "dev_id", mqtt_manager_get_device_id());
 
     cJSON_AddNumberToObject(root, "uptime", (double)(esp_timer_get_time() / 1000000ULL));
     cJSON_AddNumberToObject(root, "heap", (double)esp_get_free_heap_size());
@@ -430,6 +640,7 @@ static esp_err_t mqtt_api_get_handler(httpd_req_t *req) {
     cJSON_AddStringToObject(root, "user", s.user);
     cJSON_AddStringToObject(root, "pass", s.pass);   // пароль отдаётся как был введён (старое поведение страницы /settings)
     cJSON_AddStringToObject(root, "device_name", s.device_name);
+    cJSON_AddStringToObject(root, "prefix", s.prefix);   // Fix2: префикс автодискавери HA
 
     char *out = cJSON_Print(root);
     cJSON_Delete(root);
@@ -606,7 +817,7 @@ static esp_err_t automation_api_delete_handler(httpd_req_t *req) {
 }
 
 // ============================================
-// ОБРАБОТЧИК GET /rs485/status (ЭТАП 4: + timeout)
+// ОБРАБОТЧИК GET /rs485/status (ЭТАП 4: + timeout; Fix2: + enabled)
 // ============================================
 static esp_err_t rs485_status_get_handler(httpd_req_t *req) {
     ESP_LOGD(TAG, ">>> GET %s", req->uri);   /* HOTFIX: периодический опрос */
@@ -614,9 +825,10 @@ static esp_err_t rs485_status_get_handler(httpd_req_t *req) {
     rs485_config_t cfg;
     rs485_get_config(&cfg);
 
-    char json[160];
+    char json[200];
     snprintf(json, sizeof(json),
-             "{\"mode\":%d,\"baud\":%lu,\"addr\":%u,\"timeout\":%u,\"frames\":%lu,\"errors\":%lu}",
+             "{\"enabled\":%s,\"mode\":%d,\"baud\":%lu,\"addr\":%u,\"timeout\":%u,\"frames\":%lu,\"errors\":%lu}",
+             rs485_is_initialized() ? "true" : "false",
              cfg.mode, (unsigned long)cfg.baud_rate, (unsigned)cfg.slave_address,
              (unsigned)cfg.timeout_ms,
              (unsigned long)rs485_get_frame_count(), (unsigned long)rs485_get_error_count());
@@ -758,7 +970,7 @@ static esp_err_t buttons_api_get_handler(httpd_req_t *req) {
     btn_action_cfg_t cfg[BTN_COUNT][BTN_EVENT_COUNT];
     button_manager_get_actions(cfg);
 
-    static const char *const ev_names[BTN_EVENT_COUNT] = { "click1", "click2", "click3", "long" };
+    static const char *const ev_names[BTN_EVENT_COUNT] = { "click1", "click2", "click3", "hold" };
 
     cJSON *root = cJSON_CreateObject();
     if (!root) {
@@ -771,11 +983,19 @@ static esp_err_t buttons_api_get_handler(httpd_req_t *req) {
         cJSON *jb = cJSON_CreateObject();
         cJSON_AddNumberToObject(jb, "index", b);
 
+        // Fix2: пользовательское имя кнопки
+        char bname[BTN_NAME_MAX_LEN];
+        button_manager_get_name((uint8_t)b, bname, sizeof(bname));
+        cJSON_AddStringToObject(jb, "name", bname);
+
         btn_runtime_t rt;
         if (button_manager_get_runtime((uint8_t)b, &rt)) {
             cJSON_AddBoolToObject(jb, "pressed", rt.pressed);
             cJSON_AddStringToObject(jb, "last_event", rt.last_event);
             cJSON_AddNumberToObject(jb, "last_event_ms", (double)rt.last_event_ms);
+            // Fix2: предыдущая сработка
+            cJSON_AddStringToObject(jb, "prev_event", rt.prev_event);
+            cJSON_AddNumberToObject(jb, "prev_event_ms", (double)rt.prev_event_ms);
         }
 
         cJSON *acts = cJSON_AddObjectToObject(jb, "actions");
@@ -783,6 +1003,14 @@ static esp_err_t buttons_api_get_handler(httpd_req_t *req) {
             cJSON *je = cJSON_CreateObject();
             cJSON_AddStringToObject(je, "action", button_manager_action_to_name(cfg[b][e].action));
             cJSON_AddNumberToObject(je, "channel", cfg[b][e].channel);
+            // Fix2: маска выходов как список (bit i = выход i+1);
+            // пустая маска (старый конфиг) -> одиночный канал
+            uint8_t mask = cfg[b][e].channel_mask & 0x0F;
+            if (!mask) mask = (uint8_t)(1u << (cfg[b][e].channel & 0x03));
+            cJSON *chs = cJSON_AddArrayToObject(je, "channels");
+            for (int c = 0; c < 4; c++) {
+                if (mask & (1u << c)) cJSON_AddItemToArray(chs, cJSON_CreateNumber(c));
+            }
             cJSON_AddNumberToObject(je, "brightness", cfg[b][e].brightness);
             cJSON_AddItemToObject(acts, ev_names[e], je);
         }
@@ -811,14 +1039,18 @@ static esp_err_t buttons_api_get_handler(httpd_req_t *req) {
 // ============================================
 // ЭТАП 2: ОБРАБОТЧИК POST /api/buttons
 // {"button":0,"event":"click1","action":"toggle",
-//  "channel":0,"brightness":50}
-// event:  click1|click2|click3|long
+//  "channels":[0,2],"brightness":50}
+// Fix2: событие "hold" (принимается и старое "long");
+//       "channels" — несколько выходов на одно действие;
+//       "name" — переименование кнопки (BTN1 -> своё имя,
+//                имя используется в топиках Home Assistant)
+// event:  click1|click2|click3|hold
 // action: none|toggle|on|off|dim|brightness_set
 // ============================================
 static esp_err_t buttons_api_post_handler(httpd_req_t *req) {
     ESP_LOGI(TAG, ">>> POST %s", req->uri);
 
-    char buffer[192] = {0};
+    char buffer[256] = {0};
     int ret = httpd_req_recv(req, buffer, sizeof(buffer) - 1);
     if (ret <= 0) {
         httpd_resp_send_500(req);
@@ -837,8 +1069,36 @@ static esp_err_t buttons_api_post_handler(httpd_req_t *req) {
     cJSON *ch_j  = cJSON_GetObjectItem(root, "channel");
     cJSON *br_j  = cJSON_GetObjectItem(root, "brightness");
 
-    if (!cJSON_IsNumber(btn_j) || !cJSON_IsString(ev_j) || !cJSON_IsString(act_j) ||
+    if (!cJSON_IsNumber(btn_j) ||
         btn_j->valueint < 0 || btn_j->valueint >= BTN_COUNT) {
+        cJSON_Delete(root);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad fields");
+        return ESP_FAIL;
+    }
+
+    int btn = btn_j->valueint;
+
+    // Fix2: переименование кнопки (может приходить отдельно от события)
+    cJSON *name_j = cJSON_GetObjectItem(root, "name");
+    if (cJSON_IsString(name_j)) {
+        button_manager_set_name((uint8_t)btn, name_j->valuestring);
+        // топик кнопки зависит от имени — обновляем discovery
+        if (modules_btn_mqtt_enabled(btn) && mqtt_manager_is_connected()) {
+            mqtt_manager_publish_button_discovery(btn);
+            if (g_status) mqtt_manager_publish_button_state(btn, g_status->button_state[btn]);
+        }
+    }
+
+    // только переименование (без события) — на этом заканчиваем
+    if (!cJSON_IsString(ev_j)) {
+        cJSON_Delete(root);
+        s_cache_buttons_us = 0;
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
+        return ESP_OK;
+    }
+
+    if (!cJSON_IsString(act_j)) {
         cJSON_Delete(root);
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad fields");
         return ESP_FAIL;
@@ -848,7 +1108,8 @@ static esp_err_t buttons_api_post_handler(httpd_req_t *req) {
     if      (strcmp(ev_j->valuestring, "click1") == 0) ev = BTN_EV_CLICK1;
     else if (strcmp(ev_j->valuestring, "click2") == 0) ev = BTN_EV_CLICK2;
     else if (strcmp(ev_j->valuestring, "click3") == 0) ev = BTN_EV_CLICK3;
-    else if (strcmp(ev_j->valuestring, "long")   == 0) ev = BTN_EV_LONG;
+    else if (strcmp(ev_j->valuestring, "hold")   == 0) ev = BTN_EV_HOLD;
+    else if (strcmp(ev_j->valuestring, "long")   == 0) ev = BTN_EV_HOLD;   // совместимость
     else {
         cJSON_Delete(root);
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad event");
@@ -857,10 +1118,38 @@ static esp_err_t buttons_api_post_handler(httpd_req_t *req) {
 
     btn_action_cfg_t cfg = {0};
     cfg.action     = (uint8_t)button_manager_action_from_name(act_j->valuestring);
-    cfg.channel    = cJSON_IsNumber(ch_j) ? (uint8_t)ch_j->valueint : (uint8_t)btn_j->valueint;
     cfg.brightness = cJSON_IsNumber(br_j) ? (uint8_t)br_j->valueint : 50;
 
-    esp_err_t err = button_manager_set_action((uint8_t)btn_j->valueint, ev, &cfg);
+    // Fix2: один или несколько выходов на действие
+    uint8_t mask = 0;
+    cJSON *chs_j = cJSON_GetObjectItem(root, "channels");
+    if (cJSON_IsArray(chs_j)) {
+        cJSON *it = NULL;
+        cJSON_ArrayForEach(it, chs_j) {
+            if (cJSON_IsNumber(it) && it->valueint >= 0 && it->valueint < BTN_COUNT) {
+                mask |= (uint8_t)(1u << it->valueint);
+            }
+        }
+    } else {
+        cJSON *m_j = cJSON_GetObjectItem(root, "channel_mask");
+        if (cJSON_IsNumber(m_j) && m_j->valueint >= 0 && m_j->valueint <= 0x0F) {
+            mask = (uint8_t)m_j->valueint;
+        }
+    }
+    if (mask == 0) {
+        // одиночный канал (старый формат запроса)
+        int ch = cJSON_IsNumber(ch_j) ? ch_j->valueint : btn;
+        if (ch < 0 || ch >= BTN_COUNT) ch = btn;
+        mask = (uint8_t)(1u << ch);
+    }
+    cfg.channel_mask = mask;
+    cfg.channel = (uint8_t)(mask & 0x0F);
+    // channel = первый выбранный выход (для совместимости со старым UI)
+    for (int c = 0; c < BTN_COUNT; c++) {
+        if (mask & (1u << c)) { cfg.channel = (uint8_t)c; break; }
+    }
+
+    esp_err_t err = button_manager_set_action((uint8_t)btn, ev, &cfg);
     cJSON_Delete(root);
     s_cache_buttons_us = 0;   /* HOTFIX: конфиг изменился — кэш недействителен */
 
@@ -1094,6 +1383,71 @@ static esp_err_t analog_api_calibrate_handler(httpd_req_t *req) {
 }
 
 // ============================================
+// Fix2: GET /api/onewire — состояние шин 1-Wire (DS18B20)
+// ============================================
+static esp_err_t onewire_api_get_handler(httpd_req_t *req) {
+    ESP_LOGD(TAG, ">>> GET %s", req->uri);
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    cJSON_AddBoolToObject(root, "enabled", onewire_manager_is_running());
+
+    cJSON *channels = cJSON_AddArrayToObject(root, "channels");
+    for (int b = 0; b < OW_BUS_COUNT; b++) {
+        cJSON *jc = cJSON_CreateObject();
+        cJSON_AddNumberToObject(jc, "index", b);
+        cJSON_AddNumberToObject(jc, "gpio", onewire_manager_get_gpio(b));
+        int count = onewire_manager_get_device_count(b);
+        cJSON_AddNumberToObject(jc, "count", count);
+
+        cJSON *devices = cJSON_AddArrayToObject(jc, "devices");
+        for (int d = 0; d < count; d++) {
+            uint64_t addr = 0;
+            float temp = 0.0f;
+            bool valid = false;
+            cJSON *jd = cJSON_CreateObject();
+            if (onewire_manager_get_device(b, d, &addr, &temp, &valid)) {
+                char addr_str[24];
+                snprintf(addr_str, sizeof(addr_str), "%016llX", (unsigned long long)addr);
+                cJSON_AddStringToObject(jd, "addr", addr_str);
+                cJSON_AddNumberToObject(jd, "temp", (double)temp);
+                cJSON_AddBoolToObject(jd, "valid", valid);
+            } else {
+                cJSON_AddStringToObject(jd, "addr", "-");
+                cJSON_AddNumberToObject(jd, "temp", 0);
+                cJSON_AddBoolToObject(jd, "valid", false);
+            }
+            cJSON_AddItemToArray(devices, jd);
+        }
+        cJSON_AddItemToArray(channels, jc);
+    }
+
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, out, strlen(out));
+    free(out);
+    return ESP_OK;
+}
+
+// Fix2: POST /api/onewire/scan — повторный поиск датчиков
+static esp_err_t onewire_api_scan_handler(httpd_req_t *req) {
+    ESP_LOGI(TAG, ">>> POST %s", req->uri);
+    if (!onewire_manager_is_running()) {
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"error\":\"1-Wire module disabled\"}");
+        return ESP_OK;
+    }
+    onewire_manager_rescan();
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
+    return ESP_OK;
+}
+
+// ============================================
 // CORS
 // ============================================
 static esp_err_t options_handler(httpd_req_t *req) {
@@ -1120,7 +1474,7 @@ void webserver_start(void) {
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.lru_purge_enable = true;
-    config.max_uri_handlers = 30;   // ЭТАП 4: +/api/toggle +/api/mqtt +/api/system/reboot
+    config.max_uri_handlers = 40;   // Fix2: +/api/wifi +/api/modules +/api/channel_mqtt +/api/button_mqtt +/api/onewire +/api/onewire/scan
     config.stack_size = 8192;
     config.core_id = 0;
 
@@ -1135,7 +1489,7 @@ void webserver_start(void) {
     reg(server, "/setup",                   HTTP_GET,   redirect_handler, (void *)"#settings");
     reg(server, "/settings",                HTTP_GET,   redirect_handler, (void *)"#settings");
     reg(server, "/automation",              HTTP_GET,   redirect_handler, (void *)"#automation");
-    reg(server, "/rs485",                   HTTP_GET,   redirect_handler, (void *)"#settings");
+    reg(server, "/rs485",                   HTTP_GET,   redirect_handler, (void *)"#rs485");   // Fix2: вкладка RS485
 
     // формы (ответы JSON)
     reg(server, "/setup",                   HTTP_POST,  setup_post_handler, NULL);
@@ -1171,6 +1525,15 @@ void webserver_start(void) {
     reg(server, "/api/analog",              HTTP_GET,   analog_api_get_handler, NULL);
     reg(server, "/api/analog",              HTTP_POST,  analog_api_post_handler, NULL);
     reg(server, "/api/analog/calibrate",    HTTP_POST,  analog_api_calibrate_handler, NULL);
+
+    // Fix2: модули, Wi-Fi, MQTT-иконки, 1-Wire
+    reg(server, "/api/modules",             HTTP_GET,   modules_api_get_handler, NULL);
+    reg(server, "/api/modules",             HTTP_POST,  modules_api_post_handler, NULL);
+    reg(server, "/api/wifi",                HTTP_GET,   wifi_api_get_handler, NULL);
+    reg(server, "/api/channel_mqtt",        HTTP_POST,  channel_mqtt_post_handler, NULL);
+    reg(server, "/api/button_mqtt",         HTTP_POST,  button_mqtt_post_handler, NULL);
+    reg(server, "/api/onewire",             HTTP_GET,   onewire_api_get_handler, NULL);
+    reg(server, "/api/onewire/scan",        HTTP_POST,  onewire_api_scan_handler, NULL);
 
     reg(server, "/*",                       HTTP_OPTIONS, options_handler, NULL);
 
