@@ -1,0 +1,66 @@
+// ============================================
+// modules.h — флаги подключаемых модулей и MQTT-автодискавери
+//
+// Хранится в NVS:
+//   namespace "modules":  rs485, onewire          (0/1, по умолчанию 0)
+//   namespace "mqttmap":  ch0..ch3, btn0..btn3    (0/1, Fix7: по умолчанию 0)
+//                         owm_<addr>              (Fix7: флаг MQTT датчика DS18B20)
+//                         gpiomq0..gpiomq2        (Fix7: флаг MQTT GPIO-выходов)
+//   namespace "chnames":  ch0..ch3                (Fix7: имена выходов)
+//   namespace "ownames":  <addr16hex>             (Fix7: имена датчиков)
+//
+// Флаги rs485/onewire задаются на странице "Настройки" и применяются
+// ТОЛЬКО после перезагрузки (main.c читает их при старте и запускает
+// соответствующие подсистемы + вкладки в интерфейсе).
+//
+// Флаги ch*/btn*/owm_*/gpiomq* — включение публикации конкретного
+// выхода/кнопки/датчика/GPIO в Home Assistant по автодискавери
+// (иконки MQTT на страницах); применяются сразу, без перезагрузки.
+// Fix7: ВСЕ флаги по умолчанию ВЫКЛЮЧЕНЫ — публикация включается
+// только нажатием значка MQTT.
+// ============================================
+
+#ifndef MODULES_H
+#define MODULES_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define CH_NAME_MAX_LEN 24   // Fix7: макс. длина имени выхода
+
+// --- Модули (нужна перезагрузка) ---
+bool modules_rs485_enabled(void);
+bool modules_onewire_enabled(void);
+void modules_set_rs485(bool en);
+void modules_set_onewire(bool en);
+
+// --- MQTT-автодискавери (применяется сразу) ---
+bool modules_ch_mqtt_enabled(int ch);     // ch 0..3, Fix7: по умолчанию ВЫКЛ
+bool modules_btn_mqtt_enabled(int btn);   // btn 0..3, Fix7: по умолчанию ВЫКЛ
+void modules_set_ch_mqtt(int ch, bool en);
+void modules_set_btn_mqtt(int btn, bool en);
+
+// Fix7: имена выходов (передаются в Home Assistant при дискавери)
+void modules_ch_name_get(int ch, char *out, size_t out_len);
+void modules_ch_name_set(int ch, const char *name);
+
+// Fix7: датчики 1-Wire — имя и флаг MQTT по 64-битному адресу
+void modules_ow_name_get(uint64_t addr, char *out, size_t out_len);
+void modules_ow_name_set(uint64_t addr, const char *name);
+bool modules_ow_mqtt_enabled(uint64_t addr);   // по умолчанию ВЫКЛ
+void modules_ow_mqtt_set(uint64_t addr, bool en);
+
+// Fix7: GPIO-выходы 13/14/21 — флаг MQTT (по умолчанию ВЫКЛ)
+#define GPIO_OUT_COUNT 3
+bool modules_gpio_mqtt_enabled(int idx);       // idx 0..2 (GPIO13/14/21)
+void modules_gpio_mqtt_set(int idx, bool en);
+
+#ifdef __cplusplus
+}
+#endif
+#endif // MODULES_H
