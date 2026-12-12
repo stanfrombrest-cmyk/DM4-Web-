@@ -1,0 +1,232 @@
+#include "wifi_manager.h"
+#include "esp_log.h"
+#include "esp_wifi.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "nvs_flash.h"
+#include "nvs.h"
+#include <string.h>
+
+static const char *TAG = "WIFI_MANAGER";
+
+static bool wifi_initialized = false;
+static bool wifi_started = false;
+static bool wifi_connected = false;
+static char ip_addr[16] = "0.0.0.0";
+
+// Значения по умолчанию (используются, если нет сохранённых в NVS)
+// ВНИМАНИЕ: раньше здесь были жёстко зашитые SSID/пароль — это утекло в git-историю.
+// Теперь креды задаются ТОЛЬКО через веб (/setup) и хранятся в NVS.
+// Если в NVS пусто — устройство поднимает только AP "DM4_Setup".
+static char sta_ssid[32] = "";
+static char sta_password[64] = "";
+
+// ==========================================
+// События Wi-Fi
+// ==========================================
+static void wifi_event_handler(void *arg, esp_event_base_t event_base,
+                               int32_t event_id, void *event_data)
+{
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
+        esp_wifi_connect();
+        ESP_LOGI(TAG, "Connecting to SSID: %s", sta_ssid);
+    }
+    else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        wifi_connected = false;
+        ESP_LOGW(TAG, "WiFi disconnected, reconnecting...");
+        esp_wifi_connect();
+    }
+    else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
+        snprintf(ip_addr, sizeof(ip_addr), IPSTR, IP2STR(&event->ip_info.ip));
+        ESP_LOGI(TAG, "Got IP: %s", ip_addr);
+        wifi_connected = true;
+    }
+}
+
+// ==========================================
+// Загрузка / сохранение NVS
+// ==========================================
+bool wifi_load_credentials(char *ssid, size_t ssid_len,
+                           char *pass, size_t pass_len)
+{
+    nvs_handle_t handle;
+    if (nvs_open("wifi", NVS_READONLY, &handle) != ESP_OK) return false;
+
+    size_t len = ssid_len;
+    if (nvs_get_str(handle, "ssid", ssid, &len) != ESP_OK) {
+        nvs_close(handle);
+        return false;
+    }
+
+    len = pass_len;
+    if (nvs_get_str(handle, "password", pass, &len) != ESP_OK) {
+        nvs_close(handle);
+        return false;
+    }
+
+    nvs_close(handle);
+    return true;
+}
+
+void wifi_save_credentials(const char *ssid, const char *pass)
+{
+    nvs_handle_t handle;
+    if (nvs_open("wifi", NVS_READWRITE, &handle) != ESP_OK) return;
+
+    nvs_set_str(handle, "ssid", ssid);
+    nvs_set_str(handle, "password", pass);
+    nvs_commit(handle);
+    nvs_close(handle);
+
+    strncpy(sta_ssid, ssid, sizeof(sta_ssid) - 1);
+    strncpy(sta_password, pass, sizeof(sta_password) - 1);
+}
+
+// ==========================================
+// Основные функции
+// ==========================================
+void wifi_manager_start(void)
+{
+    if (!wifi_initialized) {
+        wifi_initialized = true;
+
+        // Проверяем, есть ли сохранённые креды
+        char saved_ssid[32];
+        char saved_pass[64];
+        if (wifi_load_credentials(saved_ssid, sizeof(saved_ssid),
+                                  saved_pass, sizeof(saved_pass))) {
+            strncpy(sta_ssid, saved_ssid, sizeof(sta_ssid) - 1);
+            strncpy(sta_password, saved_pass, sizeof(sta_password) - 1);
+        }
+
+        wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+        esp_err_t err = esp_wifi_init(&cfg);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "esp_wifi_init failed: %s", esp_err_to_name(err));
+            return;
+        }
+
+        // Нет сохранённых кредов — поднимаем только AP (режим настройки)
+        if (sta_ssid[0] == '\0') {
+            ESP_LOGW(TAG, "No WiFi credentials in NVS - starting AP only (connect to '%s')", AP_SSID);
+            esp_wifi_set_mode(WIFI_MODE_AP);
+
+            wifi_config_t ap_cfg = {};
+            strncpy((char *)ap_cfg.ap.ssid, AP_SSID, sizeof(ap_cfg.ap.ssid) - 1);
+            strncpy((char *)ap_cfg.ap.password, AP_PASSWORD, sizeof(ap_cfg.ap.password) - 1);
+            ap_cfg.ap.max_connection = AP_MAX_CONN;
+            ap_cfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
+            esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
+
+            esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL);
+            esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL);
+
+            esp_wifi_start();
+            wifi_started = true;
+            ESP_LOGI(TAG, "WiFi started (AP only)");
+            return;
+        }
+
+        esp_wifi_set_mode(WIFI_MODE_APSTA);
+
+        // STA
+        wifi_config_t sta_cfg = {};
+        strncpy((char *)sta_cfg.sta.ssid, sta_ssid, sizeof(sta_cfg.sta.ssid) - 1);
+        strncpy((char *)sta_cfg.sta.password, sta_password, sizeof(sta_cfg.sta.password) - 1);
+        sta_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+        esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
+
+        // AP
+        wifi_config_t ap_cfg = {};
+        strncpy((char *)ap_cfg.ap.ssid, AP_SSID, sizeof(ap_cfg.ap.ssid) - 1);
+        strncpy((char *)ap_cfg.ap.password, AP_PASSWORD, sizeof(ap_cfg.ap.password) - 1);
+        ap_cfg.ap.max_connection = AP_MAX_CONN;
+        ap_cfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
+        esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
+
+        esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL);
+        esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL);
+
+        esp_wifi_start();
+        wifi_started = true;
+        ESP_LOGI(TAG, "WiFi started (STA + AP)");
+    } else {
+        esp_wifi_start();
+        wifi_started = true;
+        ESP_LOGI(TAG, "WiFi restarted");
+    }
+}
+
+void wifi_manager_stop(void)
+{
+    if (wifi_started) {
+        esp_wifi_stop();
+        wifi_started = false;
+        wifi_connected = false;
+        ESP_LOGI(TAG, "WiFi stopped");
+    }
+}
+
+bool wifi_is_connected(void)
+{
+    return wifi_connected;
+}
+
+const char* wifi_get_ip(void)
+{
+    return ip_addr;
+}
+
+// ==========================================
+// Управление режимами
+// ==========================================
+void wifi_start_ap(void)
+{
+    esp_wifi_set_mode(WIFI_MODE_AP);
+    esp_wifi_start();
+}
+
+void wifi_start_sta(const char *ssid, const char *pass)
+{
+    strncpy(sta_ssid, ssid, sizeof(sta_ssid) - 1);
+    strncpy(sta_password, pass, sizeof(sta_password) - 1);
+
+    if (wifi_initialized) {
+        wifi_config_t sta_cfg = {};
+        strncpy((char *)sta_cfg.sta.ssid, ssid, sizeof(sta_cfg.sta.ssid) - 1);
+        strncpy((char *)sta_cfg.sta.password, pass, sizeof(sta_cfg.sta.password) - 1);
+        esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
+        esp_wifi_connect();
+    }
+}
+
+void wifi_apply_credentials(const char *ssid, const char *pass)
+{
+    // 1. Сохраняем в NVS, чтобы после перезагрузки тоже работало
+    wifi_save_credentials(ssid, pass);
+
+    // 2. Обновляем внутренние переменные
+    strncpy(sta_ssid, ssid, sizeof(sta_ssid) - 1);
+    strncpy(sta_password, pass, sizeof(sta_password) - 1);
+
+    if (!ssid || !pass) return;
+
+    // 3. Применяем к конфигурации Wi-Fi (даже если Wi-Fi сейчас остановлен)
+    if (wifi_initialized) {
+        wifi_config_t sta_cfg = {};
+        strncpy((char *)sta_cfg.sta.ssid, ssid, sizeof(sta_cfg.sta.ssid) - 1);
+        strncpy((char *)sta_cfg.sta.password, pass, sizeof(sta_cfg.sta.password) - 1);
+        sta_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+        esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
+
+        // 4. Если Wi-Fi запущен — переподключаемся к новой сети
+        if (wifi_started) {
+            esp_wifi_disconnect();
+            esp_wifi_connect();
+            ESP_LOGI(TAG, "WiFi credentials updated, reconnecting to %s", ssid);
+        }
+    } else {
+        ESP_LOGI(TAG, "WiFi credentials saved, will apply on next start");
+    }
+}

@@ -1,0 +1,6 @@
+dependencies:
+  espressif/cjson: "^1.7.15"
+  espressif/w5500: "^1.0.0"
+ 
+  espressif/mqtt:
+      version: "^1.0.0"
