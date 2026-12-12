@@ -22,6 +22,58 @@ static char sta_ssid[32] = "";
 static char sta_password[64] = "";
 
 // ==========================================
+// Чекбокс "Включить Wi-Fi" (NVS "wifi"/"enabled").
+// Пока флаг снят — Wi-Fi вообще не запускается.
+// ==========================================
+static bool s_wifi_enabled = false;
+static bool s_wifi_enabled_loaded = false;
+
+static bool wifi_load_enabled(void)
+{
+    nvs_handle_t handle;
+    s_wifi_enabled = false;
+    if (nvs_open("wifi", NVS_READONLY, &handle) == ESP_OK) {
+        uint8_t v = 0;
+        if (nvs_get_u8(handle, "enabled", &v) == ESP_OK) {
+            s_wifi_enabled = (v == 1);
+        }
+        nvs_close(handle);
+    }
+    s_wifi_enabled_loaded = true;
+    ESP_LOGI(TAG, "Wi-Fi enabled flag from NVS: %d", s_wifi_enabled ? 1 : 0);
+    return s_wifi_enabled;
+}
+
+bool wifi_is_enabled(void)
+{
+    if (!s_wifi_enabled_loaded) wifi_load_enabled();
+    return s_wifi_enabled;
+}
+
+void wifi_set_enabled(bool en)
+{
+    wifi_is_enabled();   // гарантируем, что текущее значение загружено из NVS
+    if (s_wifi_enabled == en) return;
+
+    nvs_handle_t handle;
+    if (nvs_open("wifi", NVS_READWRITE, &handle) == ESP_OK) {
+        nvs_set_u8(handle, "enabled", en ? 1 : 0);
+        nvs_commit(handle);
+        nvs_close(handle);
+    }
+
+    s_wifi_enabled = en;
+
+    if (en) {
+        ESP_LOGI(TAG, "Wi-Fi enabled from web -> starting");
+        wifi_manager_start();
+    } else {
+        ESP_LOGI(TAG, "Wi-Fi disabled from web -> stopping");
+        wifi_manager_stop();
+    }
+}
+
+// ==========================================
 // События Wi-Fi
 // ==========================================
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
@@ -88,6 +140,12 @@ void wifi_save_credentials(const char *ssid, const char *pass)
 // ==========================================
 void wifi_manager_start(void)
 {
+    // Флаг "Включить Wi-Fi" снят — радиомодуль не запускаем вовсе.
+    if (!wifi_is_enabled()) {
+        ESP_LOGI(TAG, "Wi-Fi disabled by setting, not starting");
+        return;
+    }
+
     if (!wifi_initialized) {
         wifi_initialized = true;
 
@@ -225,6 +283,8 @@ void wifi_apply_credentials(const char *ssid, const char *pass)
             esp_wifi_disconnect();
             esp_wifi_connect();
             ESP_LOGI(TAG, "WiFi credentials updated, reconnecting to %s", ssid);
+        } else {
+            ESP_LOGI(TAG, "WiFi credentials saved, will apply on next start");
         }
     } else {
         ESP_LOGI(TAG, "WiFi credentials saved, will apply on next start");
