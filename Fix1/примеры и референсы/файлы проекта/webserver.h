@@ -10,7 +10,10 @@
 //   analog_raw_mv[]  — отфильтрованное сырое значение ADS1115, мВ,
 //   analog_percent[] — нормировка 0..100 по шкале канала,
 //   analog_fault[]   — 0 none / 1 loop_break / 2 over_range.
-// Заполняет модуль analog_input (задача analog_in).
+// Fix2: добавлены поля 1-Wire (onewire_manager, модуль "1-WIRE"):
+//   onewire_temp[]   — температура первого датчика шины, °C
+//   onewire_valid[]  — данные актуальны (есть датчик и чтение успешно)
+//   onewire_count[]  — число найденных датчиков на шине (0..4)
 typedef struct {
     float brightness[4];
     bool  button_state[4];
@@ -18,6 +21,9 @@ typedef struct {
     float analog_raw_mv[4];     // ЭТАП 3: сырое значение, мВ
     float analog_percent[4];    // ЭТАП 3: 0..100
     uint8_t analog_fault[4];    // ЭТАП 3: ai_fault_t
+    float onewire_temp[4];      // Fix2: 1-Wire, °C
+    bool  onewire_valid[4];     // Fix2: данные актуальны
+    uint8_t onewire_count[4];   // Fix2: датчиков на шине
     bool  wifi_connected;
     char  ip_address[16];
 } dm4_status_t;

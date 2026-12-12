@@ -15,6 +15,8 @@ idf_component_register(
          "channel_manager.c"        # <-- ЭТАП 2: единый менеджер каналов
          "button_manager.c"         # <-- ЭТАП 2: кнопки/входы (PCF8574)
          "analog_input.c"           # <-- ЭТАП 3: аналоговые входы (ADS1115)
+         "modules.c"                # <-- Fix2: флаги модулей RS485/1-WIRE и MQTT-иконок
+         "onewire_manager.c"        # <-- Fix2: 1-Wire DS18B20 (GPIO47/48/17/40)
     INCLUDE_DIRS "."
    REQUIRES
     esp_eth
@@ -27,10 +29,13 @@ idf_component_register(
     esp_driver_gpio
     esp_driver_uart
     esp_driver_i2c
+    esp_driver_rmt          # <-- Fix2: шина 1-Wire работает поверх RMT
     driver
     spi_flash
     espressif__w5500
     espressif__cjson
+    espressif__onewire_bus  # <-- Fix2: шина 1-Wire
+    espressif__ds18b20      # <-- Fix2: драйвер DS18B20
     nvs_flash
     lwip
 )
