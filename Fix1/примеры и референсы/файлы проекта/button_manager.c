@@ -1,5 +1,5 @@
 // ============================================
-// button_manager.c — распознавание нажатий входов DM4 (этап 2)
+// button_manager.c — распознавание нажатий входов DM4 (этап 2 + Fix2)
 //
 // 4 входа (сухие контакты через оптрон, активный уровень — LOW) на P0..P3
 // PCF8574 (0x24). Опрос одной транзакцией каждые 10 мс + программный
@@ -7,23 +7,24 @@
 //
 // Распознаваемые события:
 //   click1 / click2 / click3 — одиночное/двойное/тройное нажатие
-//       (интервал между нажатиями до 300 мс, длинное — от 600 мс);
-//   long_start — удержание достигло порога (600 мс);
-//   long_release — кнопка отпущена после длинного удержания.
+//       (интервал между нажатиями до 300 мс);
+//   hold_start — удержание достигло порога (600 мс); прежнее имя long;
+//   hold_release — кнопка отпущена после удержания.
 //
 // Каждому событию кнопки можно назначить действие (toggle/on/off/dim/
-// brightness_set) с указанием канала; конфиг хранится в NVS (namespace
-// "btnmap") и переживает перезагрузку. Заводские значения:
-//   click1 -> toggle своего канала, удержание -> диммирование своего канала.
+// brightness_set) с указанием ОДНОГО или НЕСКОЛЬКИХ выходов (маска);
+// конфиг хранится в NVS (namespace "btnmap") и переживает перезагрузку.
+// Заводские значения: click1 -> toggle своего выхода, hold -> диммирование.
 //
-// Клавиша как «выключатель с диммером»: короткое нажатие — вкл/выкл,
-// удержание — плавная регулировка (направление меняется от удержания к
-// удержанию, у краёв шкалы разворот автоматически).
+// Кнопки можно переименовывать (NVS "btnmap", ключи n0..n3) —
+// имя используется в топиках Home Assistant.
 // ============================================
 
 #include "button_manager.h"
 #include "pcf8574.h"
 #include "channel_manager.h"
+#include "mqtt_manager.h"
+#include "modules.h"
 #include "esp_log.h"
 #include "nvs.h"
 #include "freertos/FreeRTOS.h"
@@ -37,7 +38,7 @@ static const char *TAG = "BTN_MGR";
 
 #define BTN_POLL_MS        10
 #define BTN_DEBOUNCE_COUNT 3    // 3 подряд выборки = 30 мс
-#define BTN_LONG_PRESS_MS  600
+#define BTN_HOLD_PRESS_MS  600  // порог удержания
 #define BTN_MULTI_CLICK_MS 300  // макс. пауза между нажатиями серии
 #define BTN_MAX_CLICKS     3
 
@@ -56,15 +57,18 @@ typedef struct {
     int64_t  t_down;            // мс последнего нажатия
     int64_t  t_release;         // мс последнего отпускания
     uint8_t  clicks;            // счётчик нажатий в серии (1..3)
-    bool     long_fired;        // long_start уже отправлен для этого удержания
+    bool     hold_fired;        // hold_start уже отправлен для этого удержания
     char     last_event[24];    // последнее распознанное событие
     uint32_t last_event_ms;     // мс с момента загрузки
+    char     prev_event[24];    // предыдущая сработка
+    uint32_t prev_event_ms;     // мс с момента загрузки
 } btn_rt_t;
 
 static dm4_status_t *s_status = NULL;
 static SemaphoreHandle_t s_lock = NULL;
 static btn_action_cfg_t s_cfg[BTN_COUNT][BTN_EVENT_COUNT];
 static btn_rt_t s_rt[BTN_COUNT];
+static char s_names[BTN_COUNT][BTN_NAME_MAX_LEN];   // пользовательские имена
 
 static const char *ev_name(btn_event_t ev)
 {
@@ -72,14 +76,14 @@ static const char *ev_name(btn_event_t ev)
         case BTN_EV_CLICK1: return "click1";
         case BTN_EV_CLICK2: return "click2";
         case BTN_EV_CLICK3: return "click3";
-        case BTN_EV_LONG:   return "long";
+        case BTN_EV_HOLD:   return "hold";
         default:            return "?";
     }
 }
 
 // ============================================
-// Заводские назначения: click1 -> toggle своего канала,
-// удержание -> диммирование своего канала.
+// Заводские назначения: click1 -> toggle своего выхода,
+// удержание -> диммирование своего выхода.
 // ============================================
 static void config_defaults(void)
 {
@@ -87,10 +91,14 @@ static void config_defaults(void)
         for (int e = 0; e < BTN_EVENT_COUNT; e++) {
             s_cfg[b][e].action = BTN_ACTION_NONE;
             s_cfg[b][e].channel = (uint8_t)b;
+            s_cfg[b][e].channel_mask = (uint8_t)(1u << b);
             s_cfg[b][e].brightness = 50;
         }
         s_cfg[b][BTN_EV_CLICK1].action = BTN_ACTION_TOGGLE;
-        s_cfg[b][BTN_EV_LONG].action = BTN_ACTION_DIM;
+        s_cfg[b][BTN_EV_HOLD].action = BTN_ACTION_DIM;
+    }
+    for (int b = 0; b < BTN_COUNT; b++) {
+        s_names[b][0] = '\0';
     }
 }
 
@@ -109,9 +117,21 @@ static void config_load_nvs(void)
             snprintf(key, sizeof(key), "b%de%dc", b, e);
             if (nvs_get_u8(h, key, &v) == ESP_OK && v < BTN_COUNT)
                 s_cfg[b][e].channel = v;
+            snprintf(key, sizeof(key), "b%de%dm", b, e);
+            if (nvs_get_u8(h, key, &v) == ESP_OK && v <= 0x0F)
+                s_cfg[b][e].channel_mask = v;
             snprintf(key, sizeof(key), "b%de%dv", b, e);
             if (nvs_get_u8(h, key, &v) == ESP_OK && v <= 100)
                 s_cfg[b][e].brightness = v;
+        }
+        // пользовательское имя кнопки
+        {
+            char key[8];
+            snprintf(key, sizeof(key), "n%d", b);
+            size_t len = sizeof(s_names[b]);
+            if (nvs_get_str(h, key, s_names[b], &len) != ESP_OK) {
+                s_names[b][0] = '\0';
+            }
         }
     }
     nvs_close(h);
@@ -129,10 +149,23 @@ static void config_save_nvs_btn_ev(uint8_t b, uint8_t e)
     nvs_set_u8(h, key, s_cfg[b][e].action);
     snprintf(key, sizeof(key), "b%de%dc", b, e);
     nvs_set_u8(h, key, s_cfg[b][e].channel);
+    snprintf(key, sizeof(key), "b%de%dm", b, e);
+    nvs_set_u8(h, key, s_cfg[b][e].channel_mask);
     snprintf(key, sizeof(key), "b%de%dv", b, e);
     nvs_set_u8(h, key, s_cfg[b][e].brightness);
     nvs_commit(h);
     nvs_close(h);
+}
+
+// ============================================
+// Действие по маске выходов: бит i = выход i (0..3).
+// Если маска пуста (старый конфиг) — используется одиночный канал.
+// ============================================
+static uint8_t action_mask(const btn_action_cfg_t *cfg)
+{
+    uint8_t mask = cfg->channel_mask & 0x0F;
+    if (mask == 0) mask = (uint8_t)(1u << (cfg->channel & 0x03));
+    return mask;
 }
 
 // ============================================
@@ -141,44 +174,66 @@ static void config_save_nvs_btn_ev(uint8_t b, uint8_t e)
 static void dispatch_event(uint8_t b, btn_event_t ev)
 {
     const btn_action_cfg_t *cfg = &s_cfg[b][ev];
+    uint8_t mask = action_mask(cfg);
 
-    switch (cfg->action) {
-        case BTN_ACTION_TOGGLE:
-            channel_toggle(cfg->channel, CH_SRC_BUTTON);
-            break;
-        case BTN_ACTION_ON:
-            channel_on(cfg->channel, CH_SRC_BUTTON);
-            break;
-        case BTN_ACTION_OFF:
-            channel_off(cfg->channel, CH_SRC_BUTTON);
-            break;
-        case BTN_ACTION_DIM:
-            if (ev == BTN_EV_LONG)
-                channel_dim_start(cfg->channel, DIM_DIR_TOGGLE, CH_SRC_BUTTON);
-            break;
-        case BTN_ACTION_BRIGHTNESS_SET:
-            channel_set_level(cfg->channel, (float)cfg->brightness, CH_SRC_BUTTON);
-            break;
-        default:
-            break;
+    for (uint8_t ch = 0; ch < BTN_COUNT; ch++) {
+        if (!(mask & (1u << ch))) continue;
+
+        switch (cfg->action) {
+            case BTN_ACTION_TOGGLE:
+                channel_toggle(ch, CH_SRC_BUTTON);
+                break;
+            case BTN_ACTION_ON:
+                channel_on(ch, CH_SRC_BUTTON);
+                break;
+            case BTN_ACTION_OFF:
+                channel_off(ch, CH_SRC_BUTTON);
+                break;
+            case BTN_ACTION_DIM:
+                if (ev == BTN_EV_HOLD)
+                    channel_dim_start(ch, DIM_DIR_TOGGLE, CH_SRC_BUTTON);
+                break;
+            case BTN_ACTION_BRIGHTNESS_SET:
+                channel_set_level(ch, (float)cfg->brightness, CH_SRC_BUTTON);
+                break;
+            default:
+                break;
+        }
     }
 }
 
-static void dispatch_long_release(uint8_t b)
+static void dispatch_hold_release(uint8_t b)
 {
-    const btn_action_cfg_t *cfg = &s_cfg[b][BTN_EV_LONG];
+    const btn_action_cfg_t *cfg = &s_cfg[b][BTN_EV_HOLD];
     if (cfg->action == BTN_ACTION_DIM) {
-        channel_dim_stop(cfg->channel);
+        uint8_t mask = action_mask(cfg);
+        for (uint8_t ch = 0; ch < BTN_COUNT; ch++) {
+            if (mask & (1u << ch)) channel_dim_stop(ch);
+        }
     }
 }
 
 static void note_event(uint8_t b, const char *ev)
 {
     btn_rt_t *rt = &s_rt[b];
+    // предыдущая сработка <- последняя
+    strncpy(rt->prev_event, rt->last_event, sizeof(rt->prev_event) - 1);
+    rt->prev_event[sizeof(rt->prev_event) - 1] = '\0';
+    rt->prev_event_ms = rt->last_event_ms;
+
     strncpy(rt->last_event, ev, sizeof(rt->last_event) - 1);
     rt->last_event[sizeof(rt->last_event) - 1] = '\0';
     rt->last_event_ms = (uint32_t)(esp_timer_get_time() / 1000);
     ESP_LOGI(TAG, "BTN%d: %s", b + 1, ev);
+}
+
+// Публикация нажатия/отпускания кнопки в Home Assistant
+// (только если для этой кнопки включена иконка MQTT).
+static void publish_button_state(uint8_t b, bool pressed)
+{
+    if (modules_btn_mqtt_enabled((int)b)) {
+        mqtt_manager_publish_button_state((int)b, pressed);
+    }
 }
 
 // ============================================
@@ -206,10 +261,13 @@ static void button_task(void *pv)
                 rt->debounce_cnt = 0;
                 rt->raw_pressed = pressed_now;
 
+                // Нажатие/отпускание -> в Home Assistant (binary_sensor)
+                publish_button_state((uint8_t)b, pressed_now);
+
                 if (pressed_now) {
                     // ============ НАЖАТИЕ ============
                     rt->t_down = now;
-                    rt->long_fired = false;
+                    rt->hold_fired = false;
                     if (rt->state == BS_WAIT_MULTI) {
                         if (rt->clicks < BTN_MAX_CLICKS) rt->clicks++;
                     } else {
@@ -218,9 +276,9 @@ static void button_task(void *pv)
                     rt->state = BS_DOWN;
                 } else {
                     // ============ ОТПУСКАНИЕ ============
-                    if (rt->long_fired) {
-                        note_event(b, "long_release");
-                        dispatch_long_release(b);
+                    if (rt->hold_fired) {
+                        note_event(b, "hold_release");
+                        dispatch_hold_release(b);
                         rt->state = BS_IDLE;
                         rt->clicks = 0;
                     } else {
@@ -231,13 +289,13 @@ static void button_task(void *pv)
             } else {
                 rt->debounce_cnt = 0;
 
-                // --- Пока нажата: детект длинного удержания ---
+                // --- Пока нажата: детект удержания ---
                 if (rt->state == BS_DOWN && rt->raw_pressed &&
-                    !rt->long_fired && (now - rt->t_down) >= BTN_LONG_PRESS_MS) {
-                    rt->long_fired = true;
+                    !rt->hold_fired && (now - rt->t_down) >= BTN_HOLD_PRESS_MS) {
+                    rt->hold_fired = true;
                     rt->clicks = 0;                  // сбрасываем незавершённую серию
-                    note_event(b, "long_start");
-                    dispatch_event(b, BTN_EV_LONG);
+                    note_event(b, "hold_start");
+                    dispatch_event(b, BTN_EV_HOLD);
                 }
                 // --- Пауза серии закончилась: отправляем клик ---
                 else if (rt->state == BS_WAIT_MULTI && !rt->raw_pressed &&
@@ -281,9 +339,9 @@ esp_err_t button_manager_init(dm4_status_t *status)
     }
 
     ESP_LOGI(TAG, "Button manager started: poll %d ms, debounce %d ms, "
-             "long %d ms, multi %d ms (defaults: click1=toggle, hold=dim)",
+             "hold %d ms, multi %d ms (defaults: click1=toggle, hold=dim)",
              BTN_POLL_MS, BTN_DEBOUNCE_COUNT * BTN_POLL_MS,
-             BTN_LONG_PRESS_MS, BTN_MULTI_CLICK_MS);
+             BTN_HOLD_PRESS_MS, BTN_MULTI_CLICK_MS);
     return ESP_OK;
 }
 
@@ -306,8 +364,8 @@ esp_err_t button_manager_set_action(uint8_t btn, btn_event_t ev, const btn_actio
     xSemaphoreGive(s_lock);
 
     config_save_nvs_btn_ev(btn, (uint8_t)ev);
-    ESP_LOGI(TAG, "BTN%d %s -> action=%d ch=%d val=%d (saved)",
-             btn + 1, ev_name(ev), cfg->action, cfg->channel, cfg->brightness);
+    ESP_LOGI(TAG, "BTN%d %s -> action=%d ch=%d mask=0x%02X val=%d (saved)",
+             btn + 1, ev_name(ev), cfg->action, cfg->channel, cfg->channel_mask, cfg->brightness);
     return ESP_OK;
 }
 
@@ -317,7 +375,7 @@ void button_manager_reset_defaults(void)
     config_defaults();
     xSemaphoreGive(s_lock);
 
-    // Перезаписываем все ключи заводскими значениями
+    // Перезаписываем все ключи заводскими значениями (имена НЕ трогаем)
     for (int b = 0; b < BTN_COUNT; b++)
         for (int e = 0; e < BTN_EVENT_COUNT; e++)
             config_save_nvs_btn_ev((uint8_t)b, (uint8_t)e);
@@ -333,7 +391,41 @@ bool button_manager_get_runtime(uint8_t btn, btn_runtime_t *out)
     strncpy(out->last_event, s_rt[btn].last_event, sizeof(out->last_event) - 1);
     out->last_event[sizeof(out->last_event) - 1] = '\0';
     out->last_event_ms = s_rt[btn].last_event_ms;
+    strncpy(out->prev_event, s_rt[btn].prev_event, sizeof(out->prev_event) - 1);
+    out->prev_event[sizeof(out->prev_event) - 1] = '\0';
+    out->prev_event_ms = s_rt[btn].prev_event_ms;
     return true;
+}
+
+void button_manager_get_name(uint8_t btn, char *out, size_t out_len)
+{
+    if (btn >= BTN_COUNT || out == NULL || out_len == 0) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    strncpy(out, s_names[btn], out_len - 1);
+    out[out_len - 1] = '\0';
+    xSemaphoreGive(s_lock);
+}
+
+esp_err_t button_manager_set_name(uint8_t btn, const char *name)
+{
+    if (btn >= BTN_COUNT || name == NULL) return ESP_ERR_INVALID_ARG;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    strncpy(s_names[btn], name, BTN_NAME_MAX_LEN - 1);
+    s_names[btn][BTN_NAME_MAX_LEN - 1] = '\0';
+    xSemaphoreGive(s_lock);
+
+    nvs_handle_t h;
+    if (nvs_open(BTN_NVS_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
+        char key[8];
+        snprintf(key, sizeof(key), "n%d", btn);
+        nvs_set_str(h, key, s_names[btn]);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+
+    ESP_LOGI(TAG, "BTN%d renamed to '%s'", btn + 1, s_names[btn]);
+    return ESP_OK;
 }
 
 const char *button_manager_action_to_name(uint8_t action)

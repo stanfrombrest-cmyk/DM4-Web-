@@ -13,6 +13,7 @@ typedef struct {
     char    user[32];
     char    pass[64];
     char    device_name[32];
+    char    prefix[32];        // префикс автодискавери Home Assistant ("homeassistant")
 } mqtt_settings_t;
 
 void mqtt_manager_init(const char *mac_str);
@@ -24,10 +25,27 @@ void mqtt_manager_publish_status(const dm4_status_t *status);
 bool mqtt_manager_is_enabled(void);
 bool mqtt_manager_is_connected(void);
 
-// ЭТА СТРОКА БЫЛА ПРОПУЩЕНА:
+// device_id (dm4_<mac>) — для превью топиков в интерфейсе
+const char *mqtt_manager_get_device_id(void);
+
+// Состояние одного выхода/канала
 void mqtt_manager_publish_channel_state(int ch, float brightness);
 
-// Новые функции для автоматизации
+// Discovery конкретного выхода (иконка MQTT на странице "Выходы")
+void mqtt_manager_publish_channel_discovery(int ch);
+void mqtt_manager_remove_channel_discovery(int ch);
+
+// Discovery конкретной кнопки (иконка MQTT на странице "Кнопки")
+void mqtt_manager_publish_button_discovery(int btn);
+void mqtt_manager_remove_button_discovery(int btn);
+
+// Нажатие/отпускание физической кнопки -> Home Assistant (binary_sensor)
+void mqtt_manager_publish_button_state(int btn, bool pressed);
+
+// Полная переопубликация discovery (после смены префикса/флагов)
+void mqtt_manager_refresh_discovery(void);
+
+// Функции для автоматизации
 void mqtt_manager_publish_automation(const automation_rule_t *rule, const automation_state_t *state);
 void mqtt_manager_publish_automation_state(const automation_rule_t *rule, const automation_state_t *state);
 void mqtt_manager_remove_automation(const automation_rule_t *rule);

@@ -23,9 +23,11 @@
 #include "mqtt_manager.h"
 #include "automation.h"
 #include "rs485_manager.h"
-#include "channel_manager.h"   // <-- ЭТАП 2: единый менеджер каналов
-#include "button_manager.h"    // <-- ЭТАП 2: кнопки/входы
-#include "analog_input.h"      // <-- ЭТАП 3: аналоговые входы 0-5V / 4-20mA / R
+#include "channel_manager.h"    // <-- ЭТАП 2: единый менеджер каналов
+#include "button_manager.h"     // <-- ЭТАП 2: кнопки/входы
+#include "analog_input.h"       // <-- ЭТАП 3: аналоговые входы 0-5V / 4-20mA / R
+#include "modules.h"            // <-- Fix2: флаги модулей RS485 / 1-WIRE
+#include "onewire_manager.h"    // <-- Fix2: 1-Wire DS18B20 (GPIO47/48/17/40)
 
 static const char *TAG = "DM4_MAIN";
 
@@ -36,6 +38,9 @@ static dm4_status_t g_dm4_status = {
     .analog_raw_mv   = {0.0f, 0.0f, 0.0f, 0.0f},   // ЭТАП 3
     .analog_percent  = {0.0f, 0.0f, 0.0f, 0.0f},   // ЭТАП 3
     .analog_fault    = {0, 0, 0, 0},               // ЭТАП 3
+    .onewire_temp    = {0.0f, 0.0f, 0.0f, 0.0f},   // Fix2
+    .onewire_valid   = {false, false, false, false}, // Fix2
+    .onewire_count   = {0, 0, 0, 0},               // Fix2
     .wifi_connected  = false,
     .ip_address      = "0.0.0.0",
 };
@@ -52,6 +57,7 @@ static void network_fallback_update(void)
         }
     } else {
         if (wifi_paused_by_ethernet) {
+            // wifi_manager_start сам проверяет чекбокс "Включить Wi-Fi"
             wifi_manager_start();
             wifi_paused_by_ethernet = false;
             ESP_LOGI(TAG, "Ethernet inactive -> WiFi restarted");
@@ -146,7 +152,9 @@ void app_main(void)
     pcf8574_init(I2C_NUM_0);
     ads1115_init(I2C_NUM_0);
 
-    // 4. Сеть (Wi-Fi и Ethernet) - после того, как экран уже запущен
+    // 4. Сеть - после того, как экран уже запущен.
+    //    Wi-Fi стартует ТОЛЬКО если включён чекбокс "Включить Wi-Fi"
+    //    на странице "Настройки" (NVS wifi/enabled).
     wifi_manager_start();
     ethernet_init();
 
@@ -157,7 +165,7 @@ void app_main(void)
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     mqtt_manager_init(mac_str);
 
-    // 5. Менеджеры (каналы, автоматика, кнопки, аналоговые входы)
+    // 5. Менеджеры (каналы, автоматизация, кнопки, аналоговые входы)
     channel_manager_set_status_ptr(&g_dm4_status);
     channel_manager_init();
 
@@ -167,8 +175,24 @@ void app_main(void)
     button_manager_init(&g_dm4_status);
     analog_input_init(&g_dm4_status);
 
-    rs485_set_status_ptr(&g_dm4_status);
-    rs485_init();
+    // Fix2: RS485 запускается только если включён чекбокс "RS485"
+    // на странице "Настройки" (NVS modules/rs485).
+    if (modules_rs485_enabled()) {
+        ESP_LOGI(TAG, "RS485 module enabled -> init");
+        rs485_set_status_ptr(&g_dm4_status);
+        rs485_init();
+    } else {
+        ESP_LOGI(TAG, "RS485 module disabled (enable on Settings page + reboot)");
+    }
+
+    // Fix2: 1-Wire (DS18B20) запускается только если включён чекбокс "1-WIRE".
+    if (modules_onewire_enabled()) {
+        ESP_LOGI(TAG, "1-WIRE module enabled -> init");
+        onewire_manager_set_status_ptr(&g_dm4_status);
+        onewire_manager_init();
+    } else {
+        ESP_LOGI(TAG, "1-WIRE module disabled (enable on Settings page + reboot)");
+    }
 
     // 6. Веб-сервер (включен)
     webserver_start();
