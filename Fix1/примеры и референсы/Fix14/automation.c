@@ -1,0 +1,676 @@
+// ============================================
+// automation.c — движок автоматизаций DM4
+//
+// Fix13 (переработка):
+//  - правило = набор пар «ЕСЛИ (условие) → ТО (действие)» (до 4 веток);
+//    каждая ветка отслеживается и срабатывает независимо;
+//  - УБРАНА скрытая семантика «при снятии условия всегда выключать выход»:
+//    поведение при снятии условия задаётся явно (branch.off_behavior):
+//      0 — выключить выход ветки (как раньше, для совместимости),
+//      1 — ничего не делать (для взаимных правил: включение и выключение
+//          выполняют РАЗНЫЕ правила — раньше они конфликтовали и свет
+//          включался «сам», результат зависел от порядка правил);
+//  - таймеры on_delay/off_delay и гистерезис — на каждую ветку;
+//  - MQTT-команды выходов и slave-регистры — через channel_manager
+//    (см. mqtt_manager.c/rs485_manager.c), здесь без изменений.
+//
+// Изменения этапа 2 (история): set_output() через единый channel_manager
+// (фейд, синхронизация статуса, MQTT-публикация и Power Down при 0%).
+// ============================================
+
+#include "automation.h"
+#include "mqtt_manager.h"
+#include "channel_manager.h"   // выходы через менеджер каналов
+#include "rs485_manager.h"     // Fix9: значения Modbus-объектов для правил
+#include "net_sync.h"          // Fix11: сетевые объекты (mDNS)
+#include "nvs.h"
+#include "nvs_flash.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "cJSON.h"
+#include <math.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+static const char *TAG = "AUTOMATION";
+
+static automation_rule_t s_rules[MAX_AUTOMATION_RULES];
+static automation_state_t s_states[MAX_AUTOMATION_RULES];
+static uint8_t s_rule_count = 0;
+static uint8_t s_next_rule_id = 0;
+static dm4_status_t *s_dm4_status = NULL;
+
+static const char *nvs_automation_namespace = "automation";
+
+// ==============================
+// Вспомогательные
+// ==============================
+static void set_output(uint8_t ch, float pct) {
+    channel_set_level(ch, pct, CH_SRC_AUTOMATION);
+}
+
+static uint8_t rule_branches(const automation_rule_t *rule)
+{
+    uint8_t n = rule->branch_count;
+    if (n < 1) n = 1;
+    if (n > MAX_RULE_BRANCHES) n = MAX_RULE_BRANCHES;
+    return n;
+}
+
+// ==============================
+// NVS: сохранить все правила как JSON
+// ==============================
+static void save_all_to_nvs(void)
+{
+    nvs_handle_t handle;
+    if (nvs_open(nvs_automation_namespace, NVS_READWRITE, &handle) != ESP_OK) return;
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON *arr = cJSON_AddArrayToObject(root, "rules");
+
+    for (int i = 0; i < s_rule_count; i++) {
+        const automation_rule_t *rule = &s_rules[i];
+        cJSON *r = cJSON_CreateObject();
+        cJSON_AddNumberToObject(r, "id", rule->id);
+        cJSON_AddStringToObject(r, "name", rule->name);
+        cJSON_AddBoolToObject(r, "enabled", rule->enabled);
+        cJSON_AddBoolToObject(r, "resume_state", rule->resume_state);
+        cJSON_AddNumberToObject(r, "on_delay", rule->on_delay);
+        cJSON_AddNumberToObject(r, "off_delay", rule->off_delay);
+        cJSON_AddNumberToObject(r, "branch_count", rule_branches(rule));
+
+        cJSON *brs = cJSON_AddArrayToObject(r, "branches");
+        uint8_t nb = rule_branches(rule);
+        for (uint8_t b = 0; b < nb; b++) {
+            const automation_branch_t *br = &rule->branches[b];
+            cJSON *o = cJSON_CreateObject();
+            cJSON_AddNumberToObject(o, "sensor_type", br->sensor_type);
+            cJSON_AddNumberToObject(o, "input_channel", br->input_channel);
+            cJSON_AddStringToObject(o, "net_id", br->net_id);
+            cJSON_AddNumberToObject(o, "btn_event", br->btn_event);
+            cJSON_AddNumberToObject(o, "condition_type", br->condition_type);
+            cJSON_AddNumberToObject(o, "min_value", br->min_value);
+            cJSON_AddNumberToObject(o, "max_value", br->max_value);
+            cJSON_AddNumberToObject(o, "hysteresis", br->hysteresis);
+            cJSON_AddNumberToObject(o, "output_channel", br->output_channel);
+            cJSON_AddNumberToObject(o, "action", br->action);
+            cJSON_AddNumberToObject(o, "brightness", br->brightness);
+            cJSON_AddNumberToObject(o, "off_behavior", br->off_behavior);
+            cJSON_AddItemToArray(brs, o);
+        }
+
+        cJSON_AddItemToArray(arr, r);
+    }
+
+    char *json = cJSON_Print(root);
+    cJSON_Delete(root);
+    if (json) {
+        nvs_set_str(handle, "rules_json", json);
+        free(json);
+    }
+    nvs_commit(handle);
+    nvs_close(handle);
+}
+
+// ==============================
+// Fix10: принудительно сохранить все правила в NVS
+// (кнопка «Сохранить всё» в веб-интерфейсе, POST /api/save_all)
+// ==============================
+void automation_save_all(void)
+{
+    save_all_to_nvs();
+}
+
+// ==============================
+// Разобрать ветку из JSON-объекта
+// ==============================
+static void load_branch_json(const cJSON *item, automation_branch_t *br)
+{
+    memset(br, 0, sizeof(*br));
+    cJSON *f;
+    f = cJSON_GetObjectItem(item, "sensor_type");    if (f && cJSON_IsNumber(f)) br->sensor_type = (uint8_t)f->valueint;
+    f = cJSON_GetObjectItem(item, "input_channel");  if (f && cJSON_IsNumber(f)) br->input_channel = (uint8_t)f->valueint;
+    f = cJSON_GetObjectItem(item, "net_id");
+    if (f && cJSON_IsString(f) && f->valuestring) {
+        strncpy(br->net_id, f->valuestring, sizeof(br->net_id) - 1);
+        br->net_id[sizeof(br->net_id) - 1] = '\0';
+    }
+    f = cJSON_GetObjectItem(item, "btn_event");      if (f && cJSON_IsNumber(f)) br->btn_event = (uint8_t)f->valueint;
+    f = cJSON_GetObjectItem(item, "condition_type"); if (f && cJSON_IsNumber(f)) br->condition_type = (uint8_t)f->valueint;
+    f = cJSON_GetObjectItem(item, "min_value");      if (f && cJSON_IsNumber(f)) br->min_value = (float)f->valuedouble;
+    f = cJSON_GetObjectItem(item, "max_value");      if (f && cJSON_IsNumber(f)) br->max_value = (float)f->valuedouble;
+    f = cJSON_GetObjectItem(item, "hysteresis");     if (f && cJSON_IsNumber(f)) br->hysteresis = (float)f->valuedouble;
+    f = cJSON_GetObjectItem(item, "output_channel"); if (f && cJSON_IsNumber(f)) br->output_channel = (uint8_t)f->valueint;
+    f = cJSON_GetObjectItem(item, "action");         if (f && cJSON_IsNumber(f)) br->action = (uint8_t)f->valueint;
+    f = cJSON_GetObjectItem(item, "brightness");     if (f && cJSON_IsNumber(f)) br->brightness = (uint8_t)f->valueint;
+    f = cJSON_GetObjectItem(item, "off_behavior");   if (f && cJSON_IsNumber(f)) {
+        br->off_behavior = (f->valueint == 1) ? RULE_OFF_NOTHING : RULE_OFF_TURN_OFF;
+    } else {
+        br->off_behavior = RULE_OFF_TURN_OFF;   // старые правила: как раньше
+    }
+}
+
+// ==============================
+// Миграция старого (до Fix13) формата правила: плоские поля -> ветка 0
+// ==============================
+static void migrate_legacy_rule(const cJSON *item, automation_rule_t *rule)
+{
+    automation_branch_t *br = &rule->branches[0];
+    memset(br, 0, sizeof(*br));
+    cJSON *f;
+    f = cJSON_GetObjectItem(item, "sensor_type");    if (f && cJSON_IsNumber(f)) br->sensor_type = (uint8_t)f->valueint;
+    f = cJSON_GetObjectItem(item, "input_channel");  if (f && cJSON_IsNumber(f)) br->input_channel = (uint8_t)f->valueint;
+    f = cJSON_GetObjectItem(item, "net_id");
+    if (f && cJSON_IsString(f) && f->valuestring) {
+        strncpy(br->net_id, f->valuestring, sizeof(br->net_id) - 1);
+        br->net_id[sizeof(br->net_id) - 1] = '\0';
+    }
+    f = cJSON_GetObjectItem(item, "btn_event");      if (f && cJSON_IsNumber(f)) br->btn_event = (uint8_t)f->valueint;
+    f = cJSON_GetObjectItem(item, "condition_type"); if (f && cJSON_IsNumber(f)) br->condition_type = (uint8_t)f->valueint;
+    f = cJSON_GetObjectItem(item, "min_value");      if (f && cJSON_IsNumber(f)) br->min_value = (float)f->valuedouble;
+    f = cJSON_GetObjectItem(item, "max_value");      if (f && cJSON_IsNumber(f)) br->max_value = (float)f->valuedouble;
+    f = cJSON_GetObjectItem(item, "hysteresis");     if (f && cJSON_IsNumber(f)) br->hysteresis = (float)f->valuedouble;
+    f = cJSON_GetObjectItem(item, "output_channel"); if (f && cJSON_IsNumber(f)) br->output_channel = (uint8_t)f->valueint;
+    f = cJSON_GetObjectItem(item, "action");         if (f && cJSON_IsNumber(f)) br->action = (uint8_t)f->valueint;
+    f = cJSON_GetObjectItem(item, "brightness");     if (f && cJSON_IsNumber(f)) br->brightness = (uint8_t)f->valueint;
+    br->off_behavior = RULE_OFF_TURN_OFF;            // старое поведение
+    rule->branch_count = 1;
+}
+
+// ==============================
+// NVS: загрузить все правила из JSON
+// ==============================
+static void load_all_from_nvs(void)
+{
+    nvs_handle_t handle;
+    if (nvs_open(nvs_automation_namespace, NVS_READONLY, &handle) != ESP_OK) {
+        s_rule_count = 0;
+        s_next_rule_id = 0;
+        return;
+    }
+
+    size_t len = 0;
+    if (nvs_get_str(handle, "rules_json", NULL, &len) != ESP_OK) {
+        nvs_close(handle);
+        s_rule_count = 0;
+        s_next_rule_id = 0;
+        return;
+    }
+
+    char *json = malloc(len + 1);
+    if (!json) { nvs_close(handle); s_rule_count = 0; s_next_rule_id = 0; return; }
+    if (nvs_get_str(handle, "rules_json", json, &len) != ESP_OK) {
+        free(json);
+        nvs_close(handle);
+        s_rule_count = 0;
+        s_next_rule_id = 0;
+        return;
+    }
+    nvs_close(handle);
+
+    cJSON *root = cJSON_Parse(json);
+    free(json);
+    if (!root) { s_rule_count = 0; s_next_rule_id = 0; return; }
+
+    cJSON *arr = cJSON_GetObjectItem(root, "rules");
+    if (!arr || !cJSON_IsArray(arr)) {
+        cJSON_Delete(root);
+        s_rule_count = 0;
+        s_next_rule_id = 0;
+        return;
+    }
+
+    int count = cJSON_GetArraySize(arr);
+    if (count > MAX_AUTOMATION_RULES) count = MAX_AUTOMATION_RULES;
+    s_rule_count = count;
+
+    for (int i = 0; i < count; i++) {
+        cJSON *item = cJSON_GetArrayItem(arr, i);
+        if (!item) continue;
+        automation_rule_t *rule = &s_rules[i];
+        memset(rule, 0, sizeof(*rule));
+
+        cJSON *f;
+        f = cJSON_GetObjectItem(item, "id");
+        if (f && cJSON_IsNumber(f)) {
+            rule->id = (uint8_t)f->valueint;
+        } else {
+            rule->id = (uint8_t)i;   // миграция для старых данных
+        }
+        if (rule->id >= s_next_rule_id) s_next_rule_id = (uint8_t)(rule->id + 1);
+
+        f = cJSON_GetObjectItem(item, "name"); if (f && cJSON_IsString(f)) strncpy(rule->name, f->valuestring, sizeof(rule->name) - 1);
+        f = cJSON_GetObjectItem(item, "enabled"); if (f && cJSON_IsBool(f)) rule->enabled = cJSON_IsTrue(f);
+        f = cJSON_GetObjectItem(item, "resume_state"); if (f && cJSON_IsBool(f)) rule->resume_state = cJSON_IsTrue(f);
+        f = cJSON_GetObjectItem(item, "off_delay"); if (f && cJSON_IsNumber(f)) rule->off_delay = (uint16_t)f->valueint;
+        f = cJSON_GetObjectItem(item, "on_delay");  if (f && cJSON_IsNumber(f)) rule->on_delay = (uint16_t)f->valueint;
+
+        cJSON *brs = cJSON_GetObjectItem(item, "branches");
+        if (brs && cJSON_IsArray(brs)) {
+            int nb = cJSON_GetArraySize(brs);
+            if (nb > MAX_RULE_BRANCHES) nb = MAX_RULE_BRANCHES;
+            if (nb < 1) nb = 1;
+            rule->branch_count = (uint8_t)nb;
+            for (int b = 0; b < nb; b++) {
+                cJSON *bi = cJSON_GetArrayItem(brs, b);
+                if (bi) load_branch_json(bi, &rule->branches[b]);
+            }
+        } else {
+            migrate_legacy_rule(item, rule);
+        }
+
+        s_states[i] = (automation_state_t){0};
+    }
+
+    cJSON_Delete(root);
+}
+
+// ==============================
+// Проверка условия ветки с гистерезисом
+// ==============================
+static bool evaluate_condition(const automation_branch_t *br, float value, bool current_condition) {
+    float min = br->min_value;
+    float max = br->max_value;
+    float hyst = br->hysteresis;
+    if (hyst < 0.0f) hyst = 0.0f;
+
+    switch (br->condition_type) {
+        case CONDITION_RANGE:
+            if (current_condition) return (value >= min - hyst) && (value <= max + hyst);
+            else return (value >= min) && (value <= max);
+        case CONDITION_GREATER:
+            if (current_condition) return value > (min - hyst);
+            else return value > min;
+        case CONDITION_LESS:
+            if (current_condition) return value < (min + hyst);
+            else return value < min;
+        case CONDITION_EQUAL:
+            if (current_condition) return fabsf(value - min) <= (hyst + 0.01f);
+            else return fabsf(value - min) <= hyst;
+        case CONDITION_OUT_RANGE:
+            if (current_condition) return (value < min + hyst) || (value > max - hyst);
+            else return (value < min) || (value > max);
+        default:
+            return false;
+    }
+}
+
+// ==============================
+// Применить действие ветки
+// ==============================
+static void apply_action(const automation_branch_t *br) {
+    switch (br->action) {
+        case ACTION_TURN_ON:
+            set_output(br->output_channel, 100.0f);
+            break;
+        case ACTION_TURN_OFF:
+            set_output(br->output_channel, 0.0f);
+            break;
+        case ACTION_SET_BRIGHTNESS:
+            set_output(br->output_channel, (float)br->brightness);
+            break;
+        case ACTION_TOGGLE:
+            channel_toggle(br->output_channel, CH_SRC_AUTOMATION);
+            break;
+    }
+}
+
+// ==============================
+// Fix13: обновление ОДНОЙ ветки правила
+// (источник — аналоговый вход / Modbus-объект / сетевой объект)
+// ==============================
+static void update_branch(const automation_rule_t *rule, automation_state_t *state,
+                          uint8_t bi, float value) {
+    const automation_branch_t *br = &rule->branches[bi];
+
+    state->reading[bi] = value;
+
+    // Условие «изменился на >= N» — по предыдущему показанию ветки
+    bool new_condition;
+    if (br->condition_type == CONDITION_DELTA) {
+        if (state->prev_valid[bi]) {
+            float delta = fabsf(value - state->prev_reading[bi]);
+            new_condition = (delta >= br->min_value);
+        } else {
+            new_condition = false;   // нет предыдущего показания
+        }
+        state->prev_reading[bi] = value;
+        state->prev_valid[bi] = true;
+    } else {
+        new_condition = evaluate_condition(br, value, state->branch_met[bi]);
+    }
+
+    if (new_condition != state->branch_met[bi]) {
+        state->branch_met[bi] = new_condition;
+        ESP_LOGI(TAG, "Rule %u (%s) branch %u: condition %s",
+                 rule->id, rule->name, bi, new_condition ? "TRUE" : "FALSE");
+
+        if (new_condition) {
+            if (rule->on_delay > 0) {
+                // задержка включения — действие позже, по таймеру ветки
+                state->on_timer_running[bi] = true;
+                state->on_timer_start[bi] = esp_timer_get_time();
+                state->pending_action[bi] = true;
+                ESP_LOGI(TAG, "Rule %u br%u: on timer started (%u s)",
+                         rule->id, bi, rule->on_delay);
+            } else {
+                apply_action(br);
+                state->branch_active[bi] = true;
+            }
+            state->off_timer_running[bi] = false;
+            state->off_timer_start[bi] = 0;
+        } else {
+            // Fix13: снятие условия — поведение задаётся НАСТРОЙКОЙ ветки
+            if (br->off_behavior == RULE_OFF_TURN_OFF) {
+                if (rule->off_delay > 0) {
+                    state->off_timer_running[bi] = true;
+                    state->off_timer_start[bi] = esp_timer_get_time();
+                    ESP_LOGI(TAG, "Rule %u br%u: off timer started (%u s)",
+                             rule->id, bi, rule->off_delay);
+                } else {
+                    set_output(br->output_channel, 0.0f);
+                    state->branch_active[bi] = false;
+                }
+            } else {
+                // RULE_OFF_NOTHING: правило не трогает выход при снятии условия
+                // (выключение выполняет обратное правило)
+                ESP_LOGD(TAG, "Rule %u br%u: condition cleared, output kept (off_behavior=nothing)",
+                         rule->id, bi);
+            }
+            // отменить ещё не выполненную задержку включения
+            state->on_timer_running[bi] = false;
+            state->pending_action[bi] = false;
+        }
+    }
+
+    // таймер задержки включения ветки
+    if (state->on_timer_running[bi] && state->pending_action[bi]) {
+        uint32_t elapsed_ms = (uint32_t)((esp_timer_get_time() - state->on_timer_start[bi]) / 1000);
+        if (elapsed_ms >= (uint32_t)rule->on_delay * 1000) {
+            ESP_LOGI(TAG, "Rule %u br%u: on timer expired, applying action", rule->id, bi);
+            apply_action(br);
+            state->branch_active[bi] = true;
+            state->on_timer_running[bi] = false;
+            state->pending_action[bi] = false;
+        }
+    }
+
+    // таймер задержки выключения ветки (только для off_behavior = выключить)
+    if (state->off_timer_running[bi] && !state->branch_met[bi] &&
+        br->off_behavior == RULE_OFF_TURN_OFF) {
+        uint32_t elapsed_ms = (uint32_t)((esp_timer_get_time() - state->off_timer_start[bi]) / 1000);
+        uint32_t timeout_ms = (uint32_t)rule->off_delay * 1000;
+        if (elapsed_ms >= timeout_ms) {
+            ESP_LOGI(TAG, "Rule %u br%u: off timer expired, turning off", rule->id, bi);
+            set_output(br->output_channel, 0.0f);
+            state->branch_active[bi] = false;
+            state->off_timer_running[bi] = false;
+        }
+    }
+}
+
+// ==============================
+// Пересчитать агрегаты состояния (для HA/UI/Modbus-регистров)
+// ==============================
+static void recalc_aggregates(automation_state_t *state)
+{
+    bool met = false, active = false;
+    for (int b = 0; b < MAX_RULE_BRANCHES; b++) {
+        if (state->branch_met[b]) met = true;
+        if (state->branch_active[b]) active = true;
+    }
+    state->condition_met = met;
+    state->output_active = active;
+}
+
+// ==============================
+// Fix7/13: триггер от кнопки (SENSOR_TYPE_BUTTON в любой ветке)
+// Вызывается из button_manager при распознавании события.
+// ==============================
+void automation_on_button_event(uint8_t btn, uint8_t ev)
+{
+    bool changed_any = false;
+
+    for (int i = 0; i < s_rule_count; i++) {
+        automation_rule_t *rule = &s_rules[i];
+        automation_state_t *state = &s_states[i];
+        if (!rule->enabled) continue;
+
+        uint8_t nb = rule_branches(rule);
+        for (uint8_t b = 0; b < nb; b++) {
+            automation_branch_t *br = &rule->branches[b];
+            if (br->sensor_type != SENSOR_TYPE_BUTTON) continue;
+            if (br->input_channel != btn) continue;
+            if (br->btn_event != ev) continue;
+
+            // Событие совпало — выполняем действие ветки
+            ESP_LOGI(TAG, "Rule %d (%s) br%u: button BTN%d event %d -> action",
+                     i, rule->name, b, btn + 1, ev);
+            apply_action(br);
+            state->branch_met[b] = true;
+            state->branch_active[b] = true;
+            state->reading[b] = (float)(btn + 1);
+            changed_any = true;
+
+            if (rule->off_delay > 0) {
+                state->off_timer_running[b] = true;
+                state->off_timer_start[b] = esp_timer_get_time();
+            }
+        }
+        recalc_aggregates(state);
+    }
+
+    if (changed_any && mqtt_manager_is_enabled()) {
+        for (int i = 0; i < s_rule_count; i++) {
+            if (s_rules[i].enabled && s_rules[i].branches[0].sensor_type == SENSOR_TYPE_BUTTON) {
+                mqtt_manager_publish_automation_state(&s_rules[i], &s_states[i]);
+            }
+        }
+    }
+}
+
+// ==============================
+// Инициализация
+// ==============================
+void automation_init(void)
+{
+    load_all_from_nvs();
+    ESP_LOGI(TAG, "Loaded %u automation rules from NVS", s_rule_count);
+
+    // Обработка resume_state (только для ВКЛЮЧЁННЫХ правил — Fix13:
+    // раньше выключенное правило тоже обнуляло свой выход при старте)
+    for (int i = 0; i < s_rule_count; i++) {
+        if (!s_rules[i].enabled) continue;
+        if (s_rules[i].resume_state) continue;
+
+        uint8_t nb = rule_branches(&s_rules[i]);
+        for (uint8_t b = 0; b < nb; b++) {
+            channel_set_level(s_rules[i].branches[b].output_channel, 0.0f, CH_SRC_AUTOMATION);
+        }
+    }
+
+    // Если MQTT уже запущен, публикуем discovery для всех включенных правил
+    if (mqtt_manager_is_enabled()) {
+        for (int i = 0; i < s_rule_count; i++) {
+            if (s_rules[i].enabled) {
+                mqtt_manager_publish_automation(&s_rules[i], &s_states[i]);
+                mqtt_manager_publish_automation_state(&s_rules[i], &s_states[i]);
+            }
+        }
+    }
+}
+
+// ==============================
+// Процесс (вызывается каждые 500 мс)
+// ==============================
+bool automation_process(const float *analog_values)
+{
+    bool anything_changed = false;
+
+    for (int i = 0; i < s_rule_count; i++) {
+        automation_rule_t *rule = &s_rules[i];
+        automation_state_t *state = &s_states[i];
+        automation_state_t old_state = *state;
+
+        uint8_t nb = rule_branches(rule);
+
+        for (uint8_t b = 0; b < nb; b++) {
+            automation_branch_t *br = &rule->branches[b];
+
+            // Кнопочные ветки — по событию, тут только off-таймер
+            if (br->sensor_type == SENSOR_TYPE_BUTTON) {
+                if (state->off_timer_running[b]) {
+                    uint32_t elapsed_ms = (uint32_t)((esp_timer_get_time() - state->off_timer_start[b]) / 1000);
+                    if (elapsed_ms >= (uint32_t)rule->off_delay * 1000) {
+                        ESP_LOGI(TAG, "Rule %d br%u: button off timer expired, turning off", i, b);
+                        if (br->off_behavior == RULE_OFF_TURN_OFF) {
+                            set_output(br->output_channel, 0.0f);
+                            state->branch_active[b] = false;
+                        }
+                        state->off_timer_running[b] = false;
+                        state->branch_met[b] = false;
+                        anything_changed = true;
+                    }
+                }
+                continue;
+            }
+
+            // Источник значения ветки: аналоговый вход / Modbus-объект / сетевой объект
+            float value;
+            if (br->sensor_type == SENSOR_TYPE_MODBUS) {
+                rs485_entity_t e;
+                if (!rs485_entity_get(br->input_channel, &e) || !e.used) continue;
+                if (!e.ok) continue;   // Fix13: последний опрос с ошибкой — не дёргаем правило
+                value = (float)e.value;   // последнее прочитанное значение
+            } else if (br->sensor_type == SENSOR_TYPE_NETOBJ) {
+                bool valid = false;
+                if (!net_sync_value_by_id(br->net_id, &value, &valid)) continue;  // объект пропал
+                if (!valid) continue;                                             // сосед недоступен
+            } else {
+                if (br->input_channel >= 4) continue;
+                value = analog_values[br->input_channel];
+            }
+            update_branch(rule, state, b, value);
+        }
+
+        recalc_aggregates(state);
+
+        if (old_state.condition_met != state->condition_met ||
+            old_state.output_active != state->output_active ||
+            memcmp(old_state.off_timer_running, state->off_timer_running,
+                   sizeof(old_state.off_timer_running)) != 0)
+        {
+            if (mqtt_manager_is_enabled()) {
+                mqtt_manager_publish_automation_state(rule, state);
+            }
+            anything_changed = true;
+        }
+    }
+
+    return anything_changed;
+}
+
+// ==============================
+// Fix11: имя сетевого объекта по ID (для списка правил в веб-интерфейсе)
+// ==============================
+bool automation_netobj_name(const char *id, char *out, size_t out_len)
+{
+    if (!out || out_len == 0) return false;
+    out[0] = '\0';
+    if (!id || !id[0]) return false;
+
+    net_object_t o;
+    if (net_sync_value_by_id(id, NULL, NULL)) {
+        // найден — берём имя через net_sync_get (перебор; число объектов невелико)
+        int total = net_sync_total();
+        for (int i = 0; i < total; i++) {
+            if (!net_sync_get(i, &o)) break;
+            if (strcmp(o.id, id) == 0) {
+                snprintf(out, out_len, "%s", o.name);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// ==============================
+// API
+// ==============================
+void automation_set_status_ptr(dm4_status_t *status) {
+    s_dm4_status = status;
+}
+
+uint8_t automation_get_rule_count(void) {
+    return s_rule_count;
+}
+
+bool automation_get_rule(uint8_t id, automation_rule_t *rule) {
+    if (id >= s_rule_count) return false;
+    *rule = s_rules[id];
+    return true;
+}
+
+bool automation_add_rule(const automation_rule_t *rule, uint8_t *new_id) {
+    if (s_rule_count >= MAX_AUTOMATION_RULES) return false;
+
+    s_rules[s_rule_count] = *rule;
+    s_rules[s_rule_count].id = s_next_rule_id++;
+    s_states[s_rule_count] = (automation_state_t){0};
+
+    if (new_id) *new_id = s_rule_count;
+    s_rule_count++;
+
+    save_all_to_nvs();
+
+    if (mqtt_manager_is_enabled()) {
+        mqtt_manager_publish_automation(&s_rules[s_rule_count - 1], &s_states[s_rule_count - 1]);
+        mqtt_manager_publish_automation_state(&s_rules[s_rule_count - 1], &s_states[s_rule_count - 1]);
+    }
+
+    return true;
+}
+
+bool automation_update_rule(uint8_t id, const automation_rule_t *rule) {
+    if (id >= s_rule_count) return false;
+
+    uint8_t old_id = s_rules[id].id;   // сохраняем стабильный ID
+    s_rules[id] = *rule;
+    s_rules[id].id = old_id;           // восстанавливаем
+    s_states[id] = (automation_state_t){0};
+
+    save_all_to_nvs();
+
+    if (mqtt_manager_is_enabled()) {
+        mqtt_manager_publish_automation(&s_rules[id], &s_states[id]);
+        mqtt_manager_publish_automation_state(&s_rules[id], &s_states[id]);
+    }
+
+    return true;
+}
+
+bool automation_delete_rule(uint8_t id) {
+    if (id >= s_rule_count) return false;
+
+    // Удаляем сущность из HA
+    if (mqtt_manager_is_enabled()) {
+        mqtt_manager_remove_automation(&s_rules[id]);
+    }
+
+    // Сдвигаем массив
+    for (int i = id; i < s_rule_count - 1; i++) {
+        s_rules[i] = s_rules[i + 1];
+        s_states[i] = s_states[i + 1];
+    }
+    s_rule_count--;
+
+    save_all_to_nvs();
+    return true;
+}
+
+bool automation_get_state(uint8_t id, automation_state_t *state) {
+    if (id >= s_rule_count) return false;
+    *state = s_states[id];
+    return true;
+}
