@@ -1,0 +1,3 @@
+CompileFlags:
+  CompilationDatabase: C:\Users\test\workspace\dm4.1\build
+  Remove: [-m*, -f*]
