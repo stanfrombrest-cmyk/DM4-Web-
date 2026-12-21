@@ -71,6 +71,9 @@ typedef struct {
     uint16_t last_dac_code;  // последний записанный 12-битный код
     int64_t  last_pub_ms;    // время последней публикации состояния в MQTT
     bool     pub_pending;    // форс-публикация (например, после dim_stop)
+    bool     eeprom_dirty;   /* Fix40: уровень мог измениться без «движения»
+                                  (dim_stop остановил удержание на текущем
+                                  уровне) — EEPROM не синхронизирован */
     /* Fix39: переходы и поведение при перезагрузке (на канал) */
     float    fade_on_rate;   // скорость включения, %/с (100/ton_s)
     float    fade_off_rate;  // скорость выключения, %/с (100/toff_s)
@@ -248,6 +251,7 @@ static void channel_task(void *pv)
         int64_t now = now_ms();
 
         bool  move_finished[CHANNEL_COUNT] = {false};
+        bool  ee_sync[CHANNEL_COUNT] = {false};
         float snap[CHANNEL_COUNT] = {0};
 
         // 1. Двинуть уровни (под локом, быстро)
@@ -283,6 +287,12 @@ static void channel_task(void *pv)
             }
             if (was_moving || c->dimming) {
                 s_last_change_ms = now;
+            }
+            /* Fix40: EEPROM нужен синхронизации если движение закончилось
+               или dim_stop остановил удержание без «движения» */
+            if (c->eeprom_dirty) {
+                ee_sync[i] = true;
+                c->eeprom_dirty = false;
             }
         }
         xSemaphoreGive(s_lock);
@@ -329,7 +339,7 @@ static void channel_task(void *pv)
            желаемым состоянием при подаче питания (вне локов: I2C + пауза
            цикла записи EEPROM внутри функции). */
         for (int i = 0; i < CHANNEL_COUNT; i++) {
-            if (move_finished[i]) ch_eeprom_sync(i, s_ch[i].target);
+            if (move_finished[i] || ee_sync[i]) ch_eeprom_sync(i, s_ch[i].target);
         }
     }
 }
@@ -542,6 +552,8 @@ esp_err_t channel_dim_stop(int ch)
         c->target = c->level;           // остановиться на текущем уровне
         c->last_dim_dir = c->dim_dir;
         c->pub_pending = true;          // немедленно опубликовать итоговый уровень
+        c->eeprom_dirty = true;         /* Fix40: движения не будет — EEPROM
+                                           синхронизируем по флагу */
         ESP_LOGD(TAG, "CH%d dim stop at %.1f%%", ch, c->level);
     }
     xSemaphoreGive(s_lock);
