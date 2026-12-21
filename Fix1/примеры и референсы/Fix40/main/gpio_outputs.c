@@ -1,0 +1,633 @@
+// ============================================
+// gpio_outputs.c — Fix7: GPIO 13/14/21 как переключаемые выходы (реле)
+//                  Fix25: + режим ШИМ (LEDC) с ползунком-диммером
+//                  Fix26: + удаление канала («Удалить»/«Вернуть»)
+//                  Fix39: + переходы ВКЛ/ВЫКЛ (плавный фейд ШИМ)
+//                         + поведение при перезагрузке (на канал)
+//
+// Для каждого из трёх пинов на вкладке «Выходы» выбирается режим:
+//   - «Сухой контакт» — обычный GPIO Вкл/Выкл (как было до Fix25);
+//   - «ШИМ (PWM)»     — аппаратный ШИМ LEDC: яркость 0..100 %,
+//     частота и разрешение настраиваются отдельно для каждого канала.
+//
+// Fix39: у каждого канала задаются:
+//   - переход ВКЛ / переход ВЫКЛ — время ПОЛНОГО хода яркости 0->100 %
+//     и 100->0 % в секундах (0..10, 0 = мгновенно). Применимо к ШИМ;
+//     «сухой контакт» переключается всегда мгновенно (реле не умеет
+//     плавно). Фейд ведёт отдельная задача (тик 20 мс) через ledc_set_duty;
+//   - поведение при перезагрузке: «выключен» или «восстановить» —
+//     по умолчанию «восстановить» (как раньше: состояние из NVS).
+//
+// Fix26: канал можно удалить — пин переводится в высокоимпедансный
+// ввод и освобождается, канал исчезает с вкладки, из Home Assistant
+// и из регистра Modbus (читается 0, записи игнорируются). Настройки
+// остаются в NVS (ключ e0..e2 = 0), поэтому «Вернуть выход» восстанав-
+// ливает канал с прежними режимом/частотой/разрешением/яркостью.
+//
+// LEDC ESP32-S3: 8 каналов и 4 таймера в low speed mode. Каждому выходу
+// выделяется свой таймер и канал (GPIO13 -> timer0/ch0, GPIO14 ->
+// timer1/ch1, GPIO21 -> timer2/ch2), поэтому частоту и разрешение можно
+// менять независимо, не задевая соседние выходы.
+//
+// Ограничение LEDC: счётчик считает 2^разрешение тиков за период, поэтому
+// частота не может быть выше 80 МГц / 2^разрешение (при 10 битах — 78 кГц,
+// при 14 битах — 4.8 кГц). Пара «частота + разрешение» проверяется до
+// перенастройки железа — в интерфейс возвращается понятное сообщение.
+// ============================================
+
+#include "gpio_outputs.h"
+#include "modules.h"
+#include "driver/gpio.h"
+#include "driver/ledc.h"
+#include "nvs.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include <string.h>
+#include <stdio.h>
+
+#define TAG "GPIO_OUT"
+
+#define GPIO_NVS_NAMESPACE "gpioout"
+
+// Fix39: плавный фейд ШИМ
+#define GPIO_RAMP_TICK_MS       20      // тик задачи фейда, мс
+#define GPIO_RAMP_INSTANT_RATE  5000.0f // %/с — «мгновенно» (один тик)
+// Поведение при перезагрузке
+#define GPIO_BOOT_OFF       0           // после перезагрузки выключен
+#define GPIO_BOOT_RESTORE   1           // восстановить состояние до перезагрузки
+
+// LEDC ESP32-S3: низкоскоростной режим; выход -> свой таймер и канал
+#define PWM_SPEED_MODE  LEDC_LOW_SPEED_MODE
+static const ledc_timer_t   PWM_TIMER[3]   = { LEDC_TIMER_0, LEDC_TIMER_1, LEDC_TIMER_2 };
+static const ledc_channel_t PWM_CHANNEL[3] = { LEDC_CHANNEL_0, LEDC_CHANNEL_1, LEDC_CHANNEL_2 };
+
+static bool            s_on[3]   = { false, false, false };
+static gpio_out_mode_t s_mode[3] = { GPIO_OUT_MODE_DRY, GPIO_OUT_MODE_DRY, GPIO_OUT_MODE_DRY };
+static int             s_freq[3] = { GPIO_PWM_FREQ_DEFAULT, GPIO_PWM_FREQ_DEFAULT, GPIO_PWM_FREQ_DEFAULT };
+static int             s_bits[3] = { GPIO_PWM_BITS_DEFAULT, GPIO_PWM_BITS_DEFAULT, GPIO_PWM_BITS_DEFAULT };
+static int             s_duty[3] = { GPIO_PWM_DUTY_DEFAULT, GPIO_PWM_DUTY_DEFAULT, GPIO_PWM_DUTY_DEFAULT };
+// Fix26: канал на месте? удалённый канал не управляется и пин свободен
+static bool            s_present[3] = { true, true, true };
+
+/* Fix39: переходы и поведение при перезагрузке (на канал) */
+static uint16_t s_ton10[3]     = { 0, 0, 0 };    // переход ВКЛ, десятые секунды (0..100, 0 = мгновенно)
+static uint16_t s_toff10[3]    = { 0, 0, 0 };    // переход ВЫКЛ, десятые секунды
+static uint8_t  s_boot_mode[3] = { GPIO_BOOT_RESTORE, GPIO_BOOT_RESTORE, GPIO_BOOT_RESTORE };
+
+/* Fix39: плавный фейд ШИМ: применённый уровень и цель, по каналу */
+typedef struct {
+    float cur;      // применённая яркость, %
+    float target;   // цель, %
+    bool  active;   // фейд идёт
+} gpio_ramp_t;
+static gpio_ramp_t s_ramp[3] = { {0, 0, false}, {0, 0, false}, {0, 0, false} };
+
+static dm4_status_t *s_status = NULL;
+static SemaphoreHandle_t s_lock = NULL;
+
+// Отразить состояние в общий статус (для /api/status и slave-регистров)
+static void reflect(int idx)
+{
+    if (!s_status) return;
+    s_status->gpio_out[idx]  = s_present[idx] ? s_on[idx] : false;   // Fix26
+    s_status->gpio_mode[idx] = (uint8_t)s_mode[idx];
+    s_status->gpio_freq[idx] = (uint32_t)s_freq[idx];
+    s_status->gpio_bits[idx] = (uint8_t)s_bits[idx];
+    s_status->gpio_duty[idx] = (uint8_t)s_duty[idx];
+    s_status->gpio_present[idx] = s_present[idx];                    // Fix26
+}
+
+// duty в единицах LEDC-счётчика из процентов
+static uint32_t duty_counts(int idx, int pct)
+{
+    if (pct <= 0) return 0;
+    if (pct > 100) pct = 100;
+    uint32_t max = (1u << s_bits[idx]);           // полная шкала 2^бит
+    return (uint32_t)(((uint32_t)pct * (max - 1)) / 100u);
+}
+
+// --------------------------------------------
+// Железо: сухой контакт
+// --------------------------------------------
+static void hw_apply_dry(int idx)
+{
+    // если пин был отдан LEDC — вернуть его обычному GPIO
+    ledc_stop(PWM_SPEED_MODE, PWM_CHANNEL[idx], 0);
+
+    gpio_config_t io = {
+        .pin_bit_mask = (1ULL << GPIO_OUT_PINS[idx]),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        /* Fix40: внутренняя подтяжка к GND (~45 кОм) — пока устройство
+           включено, пин «сухого контакта» не висит в воздухе при выключенном
+           состоянии (защита от наводок/незаданного уровня на входе реле или
+           драйвера MOSFET). */
+        .pull_down_en = GPIO_PULLDOWN_ENABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    esp_err_t err = gpio_config(&io);
+    gpio_set_level((gpio_num_t)GPIO_OUT_PINS[idx], s_on[idx] ? 1 : 0);
+    ESP_LOGI(TAG, "GPIO%d: режим «сухой контакт», уровень %s (%s)",
+             GPIO_OUT_PINS[idx], s_on[idx] ? "ON" : "OFF", esp_err_to_name(err));
+}
+
+// --------------------------------------------
+// Железо: ШИМ (LEDC)
+// --------------------------------------------
+static esp_err_t hw_apply_pwm(int idx)
+{
+    ledc_timer_config_t timer_conf = {
+        .speed_mode      = PWM_SPEED_MODE,
+        .duty_resolution = (ledc_timer_bit_t)s_bits[idx],
+        .timer_num       = PWM_TIMER[idx],
+        .freq_hz         = (uint32_t)s_freq[idx],
+        .clk_cfg         = LEDC_AUTO_CLK,
+    };
+    esp_err_t err = ledc_timer_config(&timer_conf);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "GPIO%d: LEDC timer %u бит @ %u Гц: %s",
+                 GPIO_OUT_PINS[idx], s_bits[idx], s_freq[idx], esp_err_to_name(err));
+        return err;
+    }
+
+    ledc_channel_config_t ch_conf = {
+        .gpio_num   = GPIO_OUT_PINS[idx],
+        .speed_mode = PWM_SPEED_MODE,
+        .channel    = PWM_CHANNEL[idx],
+        .intr_type  = LEDC_INTR_DISABLE,
+        .timer_sel  = PWM_TIMER[idx],
+        .duty       = s_on[idx] ? duty_counts(idx, s_duty[idx]) : 0,
+        .hpoint     = 0,
+        .flags.output_invert = 0,
+    };
+    err = ledc_channel_config(&ch_conf);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "GPIO%d: LEDC channel: %s", GPIO_OUT_PINS[idx], esp_err_to_name(err));
+        return err;
+    }
+    /* Fix40: подтяжка к GND на pad'е (только регистры подтяжек, матрицу
+       GPIO не трогает): пока устройство включено, пин ШИМ не «висит» при
+       выключенном выходе — драйвер MOSFET не приоткрывается от наводок. */
+    gpio_pullup_dis((gpio_num_t)GPIO_OUT_PINS[idx]);
+    gpio_pulldown_en((gpio_num_t)GPIO_OUT_PINS[idx]);
+    ESP_LOGI(TAG, "GPIO%d: ШИМ %s — %d Гц, %d бит, яркость %d %%",
+             GPIO_OUT_PINS[idx], s_on[idx] ? "ВКЛ" : "выкл",
+             s_freq[idx], s_bits[idx], s_on[idx] ? s_duty[idx] : 0);
+    return ESP_OK;
+}
+
+// применить текущий режим канала к железу
+static void hw_apply(int idx)
+{
+    if (s_mode[idx] == GPIO_OUT_MODE_PWM) {
+        if (hw_apply_pwm(idx) != ESP_OK) {
+            // несовместимая частота/разрешение не должны сюда попадать
+            // (проверяются в gpio_outputs_configure), но на всякий случай
+            // откатываем канал в безопасные настройки по умолчанию
+            s_freq[idx] = GPIO_PWM_FREQ_DEFAULT;
+            s_bits[idx] = GPIO_PWM_BITS_DEFAULT;
+            hw_apply_pwm(idx);
+        }
+    } else {
+        hw_apply_dry(idx);
+    }
+}
+
+// --------------------------------------------
+// Fix39: плавный фейд ШИМ (задача, тик 20 мс).
+// Ведёт яркость от cur к target со скоростью перехода ВКЛ (вверх)
+// или ВЫКЛ (вниз); 0 с = мгновенно. По завершении — итог в NVS.
+// --------------------------------------------
+static float ramp_rate_for(int idx, bool up)
+{
+    uint16_t t10 = up ? s_ton10[idx] : s_toff10[idx];
+    float seconds = t10 / 10.0f;
+    if (seconds <= 0.05f) return GPIO_RAMP_INSTANT_RATE;
+    if (seconds > 10.0f) seconds = 10.0f;
+    return 100.0f / seconds;
+}
+
+// запустить фейд (или мгновенно применить при 0 с). Вызывается под s_lock.
+static void ramp_start_locked(int idx, float target);   // fwd — см. ниже
+static void nvs_save(int idx);                          // fwd — определение ниже
+static void ramp_start_locked(int idx, float target)
+{
+    if (!s_present[idx] || s_mode[idx] != GPIO_OUT_MODE_PWM) return;
+
+    if (target == s_ramp[idx].cur) {
+        s_ramp[idx].active = false;
+        return;
+    }
+    bool up = target > s_ramp[idx].cur;
+    float seconds = (up ? s_ton10[idx] : s_toff10[idx]) / 10.0f;
+    if (seconds <= 0.05f) {
+        // мгновенно — один шаг
+        s_ramp[idx].cur    = target;
+        s_ramp[idx].target = target;
+        s_ramp[idx].active = false;
+        uint32_t d = duty_counts(idx, (int)(target + 0.5f));
+        ledc_set_duty(PWM_SPEED_MODE, PWM_CHANNEL[idx], d);
+        ledc_update_duty(PWM_SPEED_MODE, PWM_CHANNEL[idx]);
+        return;
+    }
+    s_ramp[idx].target = target;
+    s_ramp[idx].active = true;
+}
+
+static void ramp_task(void *pv)
+{
+    TickType_t last_wake = xTaskGetTickCount();
+    while (1) {
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(GPIO_RAMP_TICK_MS));
+        bool finished[3] = { false, false, false };
+
+        if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+        for (int i = 0; i < 3; i++) {
+            if (!s_ramp[i].active) continue;
+            // канал удалён или выведен из ШИМ — фейд немедленно прекращаем
+            if (!s_present[i] || s_mode[i] != GPIO_OUT_MODE_PWM) {
+                s_ramp[i].active = false;
+                continue;
+            }
+            bool up = s_ramp[i].target > s_ramp[i].cur;
+            float step = ramp_rate_for(i, up) * (GPIO_RAMP_TICK_MS / 1000.0f);
+            if (up) {
+                s_ramp[i].cur = (s_ramp[i].target - s_ramp[i].cur <= step)
+                                ? s_ramp[i].target : s_ramp[i].cur + step;
+            } else {
+                s_ramp[i].cur = (s_ramp[i].cur - s_ramp[i].target <= step)
+                                ? s_ramp[i].target : s_ramp[i].cur - step;
+            }
+            uint32_t d = duty_counts(i, (int)(s_ramp[i].cur + 0.5f));
+            ledc_set_duty(PWM_SPEED_MODE, PWM_CHANNEL[i], d);
+            ledc_update_duty(PWM_SPEED_MODE, PWM_CHANNEL[i]);
+            if (s_ramp[i].cur == s_ramp[i].target) {
+                s_ramp[i].active = false;
+                finished[i] = true;              // итоговая яркость — в NVS
+            }
+        }
+        if (s_status) {
+            for (int i = 0; i < 3; i++) {
+                if (s_ramp[i].active) s_status->gpio_duty[i] = (uint8_t)(s_ramp[i].cur + 0.5f);
+            }
+        }
+        if (s_lock) xSemaphoreGive(s_lock);
+
+        for (int i = 0; i < 3; i++) {
+            if (finished[i]) nvs_save(i);        // NVS под своим локом внутри
+        }
+    }
+}
+
+// --------------------------------------------
+// NVS
+// --------------------------------------------
+static void nvs_save(int idx)
+{
+    nvs_handle_t h;
+    if (nvs_open(GPIO_NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return;
+    char key[8];
+    snprintf(key, sizeof(key), "e%d", idx); nvs_set_u8(h, key, s_present[idx] ? 1 : 0);   // Fix26
+    snprintf(key, sizeof(key), "g%d", idx); nvs_set_u8(h, key, s_on[idx] ? 1 : 0);
+    snprintf(key, sizeof(key), "m%d", idx); nvs_set_u8(h, key, (uint8_t)s_mode[idx]);
+    snprintf(key, sizeof(key), "f%d", idx); nvs_set_u32(h, key, (uint32_t)s_freq[idx]);
+    snprintf(key, sizeof(key), "r%d", idx); nvs_set_u8(h, key, (uint8_t)s_bits[idx]);
+    snprintf(key, sizeof(key), "d%d", idx); nvs_set_u8(h, key, (uint8_t)s_duty[idx]);
+    /* Fix39: переходы + поведение при перезагрузке */
+    snprintf(key, sizeof(key), "ton%d", idx);  nvs_set_u16(h, key, s_ton10[idx]);
+    snprintf(key, sizeof(key), "toff%d", idx); nvs_set_u16(h, key, s_toff10[idx]);
+    snprintf(key, sizeof(key), "bt%d", idx);   nvs_set_u8(h, key, s_boot_mode[idx]);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+// --------------------------------------------
+// API
+// --------------------------------------------
+void gpio_outputs_init(dm4_status_t *status)
+{
+    s_status = status;
+    if (s_lock == NULL) s_lock = xSemaphoreCreateMutex();
+
+    // Восстановление последнего состояния и настроек из NVS
+    nvs_handle_t h;
+    if (nvs_open(GPIO_NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        for (int i = 0; i < 3; i++) {
+            uint8_t v = 0;
+            char key[8];
+            // Fix26: канал на месте? ключ отсутствует у обновлений с прошлых
+            // версий — считаем канал присутствующим (обратная совместимость)
+            snprintf(key, sizeof(key), "e%d", i);
+            if (nvs_get_u8(h, key, &v) == ESP_OK) s_present[i] = (v != 0);
+            snprintf(key, sizeof(key), "g%d", i);
+            if (nvs_get_u8(h, key, &v) == ESP_OK) s_on[i] = (v == 1);
+            snprintf(key, sizeof(key), "m%d", i);
+            if (nvs_get_u8(h, key, &v) == ESP_OK) s_mode[i] = (v == 1) ? GPIO_OUT_MODE_PWM : GPIO_OUT_MODE_DRY;
+            snprintf(key, sizeof(key), "f%d", i);
+            uint32_t f = 0;
+            if (nvs_get_u32(h, key, &f) == ESP_OK && f >= 1 && f <= GPIO_PWM_FREQ_MAX_HZ) s_freq[i] = (int)f;
+            snprintf(key, sizeof(key), "r%d", i);
+            if (nvs_get_u8(h, key, &v) == ESP_OK && v >= 1 && v <= GPIO_PWM_BITS_MAX) s_bits[i] = v;
+            snprintf(key, sizeof(key), "d%d", i);
+            if (nvs_get_u8(h, key, &v) == ESP_OK) s_duty[i] = (v > 100) ? 100 : v;
+            /* Fix39: переходы + поведение при перезагрузке.
+               Ключей может не быть у обновлений с прошлых версий —
+               defaults: переходы мгновенные (как раньше), состояние
+               восстанавливается (как раньше). */
+            snprintf(key, sizeof(key), "ton%d", i);
+            uint16_t t16 = 0;
+            if (nvs_get_u16(h, key, &t16) == ESP_OK) s_ton10[i] = (t16 > 100) ? 100 : t16;
+            snprintf(key, sizeof(key), "toff%d", i);
+            if (nvs_get_u16(h, key, &t16) == ESP_OK) s_toff10[i] = (t16 > 100) ? 100 : t16;
+            snprintf(key, sizeof(key), "bt%d", i);
+            if (nvs_get_u8(h, key, &v) == ESP_OK) {
+                s_boot_mode[i] = (v == GPIO_BOOT_RESTORE) ? GPIO_BOOT_RESTORE : GPIO_BOOT_OFF;
+            }
+            // защита от невалидной пары «частота + разрешение» в NVS
+            int max_freq = 0;
+            if (!gpio_outputs_freq_bits_ok(s_freq[i], s_bits[i], &max_freq)) {
+                s_freq[i] = GPIO_PWM_FREQ_DEFAULT;
+                s_bits[i] = GPIO_PWM_BITS_DEFAULT;
+            }
+        }
+        nvs_close(h);
+    }
+
+    /* Fix39: «после перезагрузки выключен» (bt=0) — состояние из NVS
+       игнорируется, канал включается погашенным. По умолчанию (bt=1)
+       состояние восстанавливается, как раньше. */
+    for (int i = 0; i < 3; i++) {
+        if (s_boot_mode[i] == GPIO_BOOT_OFF) {
+            if (s_on[i]) {
+                ESP_LOGI(TAG, "GPIO%d: после перезагрузки выключен (настройка канала)", GPIO_OUT_PINS[i]);
+            }
+            s_on[i] = false;
+        }
+        // Fix39: стартовая точка фейда = применённая яркость
+        s_ramp[i].cur    = (s_mode[i] == GPIO_OUT_MODE_PWM && s_on[i]) ? (float)s_duty[i] : 0.0f;
+        s_ramp[i].target = s_ramp[i].cur;
+        s_ramp[i].active = false;
+    }
+
+    for (int i = 0; i < 3; i++) {
+        if (s_present[i]) {
+            hw_apply(i);                     // Fix26: удалённый канал железа не трогаем
+        }
+        reflect(i);
+        if (!s_present[i]) {
+            ESP_LOGI(TAG, "GPIO%d (idx %d): канал удалён — пин свободен (вернуть: вкладка «Выходы»)",
+                     GPIO_OUT_PINS[i], i);
+        }
+    }
+
+    /* Fix39: задача плавного фейда ШИМ */
+    if (xTaskCreate(ramp_task, "gpio_ramp", 2560, NULL, 4, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create gpio ramp task!");
+    }
+}
+
+void gpio_outputs_set(int idx, bool on)
+{
+    if (idx < 0 || idx >= 3) return;
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (!s_present[idx]) {                   // Fix26: канал удалён — управлять нельзя
+        if (s_lock) xSemaphoreGive(s_lock);
+        return;
+    }
+    s_on[idx] = on;
+    if (s_mode[idx] == GPIO_OUT_MODE_PWM) {
+        /* Fix39: яркость ведём плавно — переход ВКЛ (вверх) или ВЫКЛ
+           (в 0); 0 с в настройке = мгновенно, как раньше */
+        float target = on ? (float)s_duty[idx] : 0.0f;
+        ramp_start_locked(idx, target);
+        ESP_LOGI(TAG, "GPIO%d ШИМ -> %s (яркость %d %%)%s",
+                 GPIO_OUT_PINS[idx], on ? "ON" : "OFF", on ? s_duty[idx] : 0,
+                 s_ramp[idx].active ? " — плавно" : "");
+    } else {
+        gpio_set_level((gpio_num_t)GPIO_OUT_PINS[idx], on ? 1 : 0);
+        ESP_LOGI(TAG, "GPIO%d -> %s", GPIO_OUT_PINS[idx], on ? "ON" : "OFF");
+    }
+    reflect(idx);
+    nvs_save(idx);
+    if (s_lock) xSemaphoreGive(s_lock);
+}
+
+void gpio_outputs_toggle(int idx)
+{
+    if (idx < 0 || idx >= 3) return;
+    gpio_outputs_set(idx, !gpio_outputs_get(idx));
+}
+
+bool gpio_outputs_get(int idx)
+{
+    if (idx < 0 || idx >= 3) return false;
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool v = s_on[idx];
+    if (s_lock) xSemaphoreGive(s_lock);
+    return v;
+}
+
+int gpio_outputs_pin(int idx)
+{
+    if (idx < 0 || idx >= 3) return -1;
+    return GPIO_OUT_PINS[idx];
+}
+
+// --- Fix25: ШИМ ---
+
+gpio_out_mode_t gpio_outputs_mode(int idx)
+{
+    if (idx < 0 || idx >= 3) return GPIO_OUT_MODE_DRY;
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    gpio_out_mode_t m = s_mode[idx];
+    if (s_lock) xSemaphoreGive(s_lock);
+    return m;
+}
+
+int gpio_outputs_freq(int idx)
+{
+    if (idx < 0 || idx >= 3) return GPIO_PWM_FREQ_DEFAULT;
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    int v = s_freq[idx];
+    if (s_lock) xSemaphoreGive(s_lock);
+    return v;
+}
+
+int gpio_outputs_bits(int idx)
+{
+    if (idx < 0 || idx >= 3) return GPIO_PWM_BITS_DEFAULT;
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    int v = s_bits[idx];
+    if (s_lock) xSemaphoreGive(s_lock);
+    return v;
+}
+
+int gpio_outputs_duty(int idx)
+{
+    if (idx < 0 || idx >= 3) return 0;
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    int v = s_duty[idx];
+    if (s_lock) xSemaphoreGive(s_lock);
+    return v;
+}
+
+bool gpio_outputs_freq_bits_ok(int freq, int bits, int *max_freq)
+{
+    if (bits < 1 || bits > GPIO_PWM_BITS_MAX) return false;
+    if (freq < 1 || freq > GPIO_PWM_FREQ_MAX_HZ) return false;
+    // LEDC: период = 2^бит тиков счётчика при такте 80 МГц
+    int max = 80000000 >> bits;
+    if (max_freq) *max_freq = max;
+    return freq <= max;
+}
+
+esp_err_t gpio_outputs_configure(int idx, gpio_out_mode_t mode, int freq, int bits)
+{
+    if (idx < 0 || idx >= 3) return ESP_ERR_INVALID_ARG;
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool present = s_present[idx];           // Fix26: удалённый канал не конфигурируем
+    if (s_lock) xSemaphoreGive(s_lock);
+    if (!present) return ESP_ERR_INVALID_STATE;
+    if (mode != GPIO_OUT_MODE_DRY && mode != GPIO_OUT_MODE_PWM) return ESP_ERR_INVALID_ARG;
+
+    int max_freq = 0;
+    if (!gpio_outputs_freq_bits_ok(freq, bits, &max_freq)) {
+        ESP_LOGW(TAG, "GPIO%d: отвергнута конфигурация %d Гц / %d бит (макс %d Гц)",
+                 GPIO_OUT_PINS[idx], freq, bits, max_freq);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    gpio_out_mode_t old_mode = s_mode[idx];
+    s_mode[idx] = mode;
+    s_freq[idx] = freq;
+    s_bits[idx] = bits;
+    hw_apply(idx);
+    reflect(idx);
+    nvs_save(idx);
+    if (s_lock) xSemaphoreGive(s_lock);
+
+    if (old_mode != mode) {
+        ESP_LOGI(TAG, "GPIO%d: режим изменён на «%s»",
+                 GPIO_OUT_PINS[idx], (mode == GPIO_OUT_MODE_PWM) ? "ШИМ" : "сухой контакт");
+    }
+    return ESP_OK;
+}
+
+void gpio_outputs_set_duty(int idx, int pct)
+{
+    if (idx < 0 || idx >= 3) return;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_mode[idx] != GPIO_OUT_MODE_PWM || !s_present[idx]) {   // Fix26: удалённый — тоже нет
+        if (s_lock) xSemaphoreGive(s_lock);
+        return;                     // сухой контакт яркостью не управляется
+    }
+    s_duty[idx] = pct;
+    s_on[idx] = (pct > 0);          // 0 % = выключен
+    /* Fix39: яркость ведём плавно — вверх переход ВКЛ, вниз ВЫКЛ;
+       0 с в настройке = мгновенно, как раньше */
+    ramp_start_locked(idx, (float)pct);
+    reflect(idx);
+    nvs_save(idx);
+    if (s_lock) xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "GPIO%d ШИМ яркость -> %d %% (%s)%s", GPIO_OUT_PINS[idx], pct, s_on[idx] ? "ON" : "OFF",
+             s_ramp[idx].active ? " — плавно" : "");
+}
+
+// --- Fix26: удаление канала и возврат ---
+
+bool gpio_outputs_present(int idx)
+{
+    if (idx < 0 || idx >= 3) return false;
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool p = s_present[idx];
+    if (s_lock) xSemaphoreGive(s_lock);
+    return p;
+}
+
+void gpio_outputs_remove(int idx)
+{
+    if (idx < 0 || idx >= 3) return;
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (!s_present[idx]) {                       // уже удалён
+        if (s_lock) xSemaphoreGive(s_lock);
+        return;
+    }
+    s_on[idx] = false;
+    if (s_mode[idx] == GPIO_OUT_MODE_PWM) {
+        ledc_stop(PWM_SPEED_MODE, PWM_CHANNEL[idx], 0);   // ШИМ на пине останавливаем
+    }
+    // Пин -> высокоимпедансный ввод: выход «отстёгнут» от GPIO-матрицы,
+    // внешний прибор/провод к пину ничего не получит. gpio_reset_pin
+    // возвращает пин в состояние по умолчанию (ввод, без подтяжек).
+    gpio_reset_pin((gpio_num_t)GPIO_OUT_PINS[idx]);
+    s_present[idx] = false;
+    reflect(idx);
+    nvs_save(idx);                               // e%d = 0; настройки m/f/r/d сохранены
+    if (s_lock) xSemaphoreGive(s_lock);
+    ESP_LOGW(TAG, "GPIO%d: выход УДАЛЁН — пин освобождён (вернуть: вкладка «Выходы» → «Вернуть выход»)",
+             GPIO_OUT_PINS[idx]);
+}
+
+void gpio_outputs_restore(int idx)
+{
+    if (idx < 0 || idx >= 3) return;
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_present[idx]) {                        // уже на месте
+        if (s_lock) xSemaphoreGive(s_lock);
+        return;
+    }
+    s_present[idx] = true;
+    s_ramp[idx].cur    = (s_mode[idx] == GPIO_OUT_MODE_PWM && s_on[idx]) ? (float)s_duty[idx] : 0.0f;
+    s_ramp[idx].target = s_ramp[idx].cur;
+    s_ramp[idx].active = false;
+    hw_apply(idx);                               // сухой контакт или ШИМ с сохранёнными настройками
+    reflect(idx);
+    nvs_save(idx);                               // e%d = 1
+    if (s_lock) xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "GPIO%d: выход ВЕРНУТ (%s, %d Гц, %d бит, яркость %d %%)",
+             GPIO_OUT_PINS[idx],
+             (s_mode[idx] == GPIO_OUT_MODE_PWM) ? "ШИМ" : "сухой контакт",
+             s_freq[idx], s_bits[idx], s_duty[idx]);
+}
+
+// ============================================
+// Fix39: переходы и поведение при перезагрузке — по каналам GPIO.
+// ton_s / toff_s — время ПОЛНОГО хода яркости 0->100 / 100->0, секунды
+// (0..10, 0 = мгновенно); применимо к ШИМ, «сухой контакт» всегда
+// мгновенный. boot_mode: 0 = после перезагрузки выключен,
+// 1 = восстановить состояние до перезагрузки (по умолчанию).
+// ============================================
+esp_err_t gpio_outputs_conf_set(int idx, float ton_s, float toff_s, int boot_mode)
+{
+    if (idx < 0 || idx >= 3) return ESP_ERR_INVALID_ARG;
+    if (ton_s  < 0.0f || ton_s  > 10.0f) return ESP_ERR_INVALID_ARG;
+    if (toff_s < 0.0f || toff_s > 10.0f) return ESP_ERR_INVALID_ARG;
+
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_ton10[idx]     = (uint16_t)(ton_s  * 10.0f + 0.5f);
+    s_toff10[idx]    = (uint16_t)(toff_s * 10.0f + 0.5f);
+    s_boot_mode[idx] = (boot_mode == 1) ? GPIO_BOOT_RESTORE : GPIO_BOOT_OFF;
+    if (s_lock) xSemaphoreGive(s_lock);
+
+    nvs_save(idx);
+    ESP_LOGI(TAG, "GPIO%d конфиг: переход ВКЛ %.1f с, ВЫКЛ %.1f с, при перезагрузке %s",
+             GPIO_OUT_PINS[idx], (double)ton_s, (double)toff_s,
+             (boot_mode == 1) ? "восстановить" : "выключен");
+    return ESP_OK;
+}
+
+void gpio_outputs_conf_get(int idx, float *ton_s, float *toff_s, int *boot_mode)
+{
+    if (idx < 0 || idx >= 3) return;
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (ton_s)     *ton_s     = s_ton10[idx] / 10.0f;
+    if (toff_s)    *toff_s    = s_toff10[idx] / 10.0f;
+    if (boot_mode) *boot_mode = (s_boot_mode[idx] == GPIO_BOOT_RESTORE) ? 1 : 0;
+    if (s_lock) xSemaphoreGive(s_lock);
+}
