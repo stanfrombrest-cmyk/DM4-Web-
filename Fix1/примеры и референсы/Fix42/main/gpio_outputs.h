@@ -119,6 +119,14 @@ bool     gpio_outputs_boot_grace_active(void);
 esp_err_t gpio_outputs_conf_set(int idx, float ton_s, float toff_s, int boot_mode);
 void      gpio_outputs_conf_get(int idx, float *ton_s, float *toff_s, int *boot_mode);
 
+// --- Fix43: самопроверка пинов (модуль gpio_diag) ---
+// На время теста вывести канал из штатного управления: остановить фейд
+// и LEDC (для ШИМ), отклонять команды set/set_duty на этот канал.
+// false — канал удалён (пин и так свободен). После теста обязательно
+// вызвать gpio_outputs_diag_attach — он вернёт рабочий режим железа.
+bool     gpio_outputs_diag_detach(int idx);
+void     gpio_outputs_diag_attach(int idx);
+
 #ifdef __cplusplus
 }
 #endif

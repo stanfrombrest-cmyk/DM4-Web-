@@ -20,6 +20,7 @@ idf_component_register(
          "modules.c"                # <-- Fix2: флаги модулей RS485/1-WIRE и MQTT-иконок
          "onewire_manager.c"        # <-- Fix2: 1-Wire DS18B20 (GPIO47/48/17/40)
          "gpio_outputs.c"           # <-- Fix7: GPIO13/14/21 как выходы-реле
+         "gpio_diag.c"              # <-- Fix43: самопроверка GPIO 13/14/21 + 47/48/17/40
          "snapshot_manager.c"       # <-- Fix8: вкладка «Сохранить» — 3 образа NVS
          "mdns_manager.c"           # <-- Fix11: mDNS (вкладка "mDNS", поиск устройств)
          "net_sync.c"               # <-- Fix11: сетевые объекты (обмен между устройствами)

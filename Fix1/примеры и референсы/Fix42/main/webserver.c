@@ -66,6 +66,7 @@
 #include "log_capture.h"      // <-- Fix5: веб-вкладка Log (перехват ESP_LOG)
 #include "onewire_manager.h"  // <-- Fix2: 1-Wire DS18B20
 #include "gpio_outputs.h"     // <-- Fix7: GPIO13/14/21 (выходы-реле)
+#include "gpio_diag.h"        // <-- Fix43: самопроверка GPIO 13/14/21 + 47/48/17/40
 #include "snapshot_manager.h" // <-- Fix8: вкладка «Сохранить» — образы NVS
 #include "mdns_manager.h"    // <-- Fix11: mDNS (вкладка "mDNS", поиск устройств)
 #include "net_sync.h"        // <-- Fix11: сетевые объекты (обмен между устройствами)
@@ -1834,6 +1835,55 @@ static esp_err_t gpio_post_handler(httpd_req_t *req) {
     cJSON_Delete(root);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
+    return ESP_OK;
+}
+
+// ============================================
+// Fix43: GET /api/gpio/diag — самопроверка свободных GPIO
+// (выходы 13/14/21 + клеммы 1-Wire 47/48/17/40). Блокирующе ~0.5 с:
+// прошивка выдаёт уровни и читает пады обратно, вердикт по каждому пину.
+// Ответ: {"rows":[{"pin":13,"kind":0,"idx":0,"present":true,"mode":"сухой контакт",
+//         "pu":1,"pd":0,"drv_hi":1,"drv_lo":0,"ok":true,"verdict":"..."}, ...]}
+// ============================================
+static esp_err_t gpio_diag_get_handler(httpd_req_t *req) {
+    ESP_LOGI(TAG, ">>> GET %s (самопроверка GPIO)", req->uri);
+
+    gpio_diag_row_t rows[GPIO_DIAG_ROWS_MAX];
+    int count = 0;
+    esp_err_t err = gpio_diag_run_all(rows, GPIO_DIAG_ROWS_MAX, &count);
+    if (err != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "diag failed");
+        return ESP_FAIL;
+    }
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON *arr  = cJSON_AddArrayToObject(root, "rows");
+    for (int i = 0; i < count; i++) {
+        cJSON *it = cJSON_CreateObject();
+        cJSON_AddNumberToObject(it, "pin",     rows[i].pin);
+        cJSON_AddNumberToObject(it, "kind",    rows[i].kind);
+        cJSON_AddNumberToObject(it, "idx",     rows[i].idx);
+        cJSON_AddBoolToObject(it, "present",   rows[i].present);
+        cJSON_AddStringToObject(it, "mode",    rows[i].mode_str ? rows[i].mode_str : "");
+        cJSON_AddNumberToObject(it, "pu",      rows[i].pu);
+        cJSON_AddNumberToObject(it, "pd",      rows[i].pd);
+        cJSON_AddNumberToObject(it, "drv_hi",  rows[i].drv_hi);
+        cJSON_AddNumberToObject(it, "drv_lo",  rows[i].drv_lo);
+        cJSON_AddBoolToObject(it, "ok",        rows[i].ok);
+        cJSON_AddStringToObject(it, "verdict", rows[i].verdict);
+        cJSON_AddItemToArray(arr, it);
+    }
+    cJSON_AddBoolToObject(root, "status", true);
+
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!json) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "json failed");
+        return ESP_FAIL;
+    }
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, json);
+    cJSON_free(json);
     return ESP_OK;
 }
 
@@ -4837,6 +4887,7 @@ void webserver_start(void) {
     // Fix7: переименование выходов, GPIO-реле 13/14/21, имена/флаги датчиков
     reg(server, "/api/channel_name",        HTTP_POST,  channel_name_post_handler, NULL);
     reg(server, "/api/gpio",                HTTP_POST,  gpio_post_handler, NULL);
+    reg(server, "/api/gpio/diag",           HTTP_GET,   gpio_diag_get_handler, NULL);      // Fix43: самопроверка GPIO
     reg(server, "/api/ow_dev",              HTTP_POST,  ow_dev_post_handler, NULL);
 
     // Fix8: комментарии, AIN (имя/MQTT/комментарий), Modbus-объекты, опрос, образы

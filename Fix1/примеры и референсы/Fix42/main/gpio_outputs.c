@@ -87,6 +87,11 @@ static bool     s_boot_restored_on[3] = { false, false, false };
 #define GPIO_BOOT_GRACE_MS  10000
 static int64_t  s_boot_ms = 0;
 
+/* Fix43: пин занят самопроверкой (gpio_diag): на ~100 мс команды
+   автоматизации/MQTT/сети на этот канал отклоняются, чтобы тест шёл
+   по чистому паду и не был перебит сменой режима/уровня */
+static bool     s_diag_busy[3] = { false, false, false };
+
 /* Fix39: плавный фейд ШИМ: применённый уровень и цель, по каналу */
 typedef struct {
     float cur;      // применённая яркость, %
@@ -413,6 +418,11 @@ void gpio_outputs_set(int idx, bool on)
         if (s_lock) xSemaphoreGive(s_lock);
         return;
     }
+    if (s_diag_busy[idx]) {                  // Fix43: идёт самопроверка пина
+        if (s_lock) xSemaphoreGive(s_lock);
+        ESP_LOGW(TAG, "GPIO%d: команда отклонена — идёт самопроверка пина", GPIO_OUT_PINS[idx]);
+        return;
+    }
     s_on[idx] = on;
     if (s_mode[idx] == GPIO_OUT_MODE_PWM) {
         /* Fix39: яркость ведём плавно — переход ВКЛ (вверх) или ВЫКЛ
@@ -544,6 +554,11 @@ void gpio_outputs_set_duty(int idx, int pct)
         if (s_lock) xSemaphoreGive(s_lock);
         return;                     // сухой контакт яркостью не управляется
     }
+    if (s_diag_busy[idx]) {                  // Fix43: идёт самопроверка пина
+        if (s_lock) xSemaphoreGive(s_lock);
+        ESP_LOGW(TAG, "GPIO%d: яркость отклонена — идёт самопроверка пина", GPIO_OUT_PINS[idx]);
+        return;
+    }
     s_duty[idx] = pct;
     s_on[idx] = (pct > 0);          // 0 % = выключен
     /* Fix39: яркость ведём плавно — вверх переход ВКЛ, вниз ВЫКЛ;
@@ -664,4 +679,49 @@ bool gpio_outputs_boot_restored(int idx)
 bool gpio_outputs_boot_grace_active(void)
 {
     return (esp_timer_get_time() / 1000 - s_boot_ms) < GPIO_BOOT_GRACE_MS;
+}
+
+// ============================================
+// Fix43: самопроверка пинов (gpio_diag.c). На время теста канал выводится
+// из штатного управления: гасится фейд, останавливается LEDC (для ШИМ),
+// сторонние команды (веб/автоматизация/MQTT/сеть) на канал отклоняются.
+// По окончании gpio_outputs_diag_attach возвращает рабочий режим железа
+// (сухой контакт с прежним уровнем / LEDC с прежней яркостью).
+// ============================================
+bool gpio_outputs_diag_detach(int idx)
+{
+    if (idx < 0 || idx >= 3) return false;
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (!s_present[idx]) {                   // удалённый канал: пин и так свободен
+        if (s_lock) xSemaphoreGive(s_lock);
+        return false;
+    }
+    s_diag_busy[idx] = true;
+    s_ramp[idx].active = false;              // фейд немедленно прекращаем
+    if (s_mode[idx] == GPIO_OUT_MODE_PWM) {
+        ledc_stop(PWM_SPEED_MODE, PWM_CHANNEL[idx], 0);   // LEDC отпускает пад
+    }
+    if (s_lock) xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "GPIO%d: самопроверка — пин освобождён от штатного управления", GPIO_OUT_PINS[idx]);
+    return true;
+}
+
+void gpio_outputs_diag_attach(int idx)
+{
+    if (idx < 0 || idx >= 3) return;
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_diag_busy[idx] = false;
+    if (s_present[idx]) {
+        // синхронизировать фейд с фактическим уровнем, который сейчас
+        // применит hw_apply (фейд был остановлен на время теста)
+        if (s_mode[idx] == GPIO_OUT_MODE_PWM) {
+            s_ramp[idx].active = false;
+            s_ramp[idx].cur    = s_on[idx] ? (float)s_duty[idx] : 0.0f;
+            s_ramp[idx].target = s_ramp[idx].cur;
+        }
+        hw_apply(idx);                       // вернуть сухой контакт / LEDC с настройками канала
+        reflect(idx);
+    }
+    if (s_lock) xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "GPIO%d: самопроверка завершена — канал вернулся в рабочий режим", GPIO_OUT_PINS[idx]);
 }
