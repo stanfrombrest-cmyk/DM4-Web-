@@ -56,10 +56,18 @@ enum {
 
     REG_WIFI_STATUS    = 0x0030,
 
-    // Fix7: GPIO-выходы 13/14/21 (реле) — чтение и запись FC06
+    // Fix7: GPIO-выходы (реле) — чтение и запись FC06
+    // Fix44: регистров семь: 13/14/21 (0x40..0x42) и переделываемые пины
+    // 1-Wire 47/48/17/40 (0x43..0x46). Пин, занятый 1-Wire, читается как 0
+    // и записи игнорирует (как удалённый канал).
     REG_GPIO13         = 0x0040,
     REG_GPIO14         = 0x0041,
     REG_GPIO21         = 0x0042,
+    REG_GPIO47         = 0x0043,
+    REG_GPIO48         = 0x0044,
+    REG_GPIO17         = 0x0045,
+    REG_GPIO40         = 0x0046,
+    REG_GPIO_LAST      = REG_GPIO40,
 
     // Fix7: IP-адрес как 4 октета (регистры 0x0100..0x0103, только чтение).
     // Прежние тестовые регистры 256..263 удалены по решению владельца.
@@ -290,6 +298,9 @@ static uint16_t rs485_ip_octet(int n)
 
 static uint16_t rs485_gpio_reg_value(int idx)
 {
+    // Fix44: удалённый канал или пин, занятый 1-Wire (present=false),
+    // читается как 0 (раньше удалённый канал отдавал устаревшее состояние)
+    if (!gpio_outputs_present(idx)) return 0;
     // Fix25: в ШИМ-режиме регистр отдаёт яркость x10 % (0..1000),
     // в режиме «сухой контакт» — 0/1, как раньше
     if (gpio_outputs_mode(idx) == GPIO_OUT_MODE_PWM) {
@@ -315,8 +326,8 @@ static void slave_read_holding_reg(uint16_t reg, uint16_t *value)
         return;
     }
 
-    // Fix7: GPIO-выходы 64..66
-    if (reg >= REG_GPIO13 && reg <= REG_GPIO21) {
+    // Fix7/Fix44: GPIO-выходы 64..70
+    if (reg >= REG_GPIO13 && reg <= REG_GPIO_LAST) {
         *value = rs485_gpio_reg_value((int)(reg - REG_GPIO13));
         return;
     }
@@ -412,11 +423,15 @@ static void slave_write_holding_reg(uint16_t reg, uint16_t value)
         }
     }
 
-    // Fix7: GPIO-выходы 64..66 — управление реле/ШИМ из Modbus (FC06)
+    // Fix7/Fix44: GPIO-выходы 64..70 — управление реле/ШИМ из Modbus (FC06)
     // Fix25: в ШИМ-режиме значение >= 2 задаёт яркость x10 % (500 = 50 %),
     // 0 — выключить, 1 — включить с сохранённой яркостью
-    if (reg >= REG_GPIO13 && reg <= REG_GPIO21) {
+    if (reg >= REG_GPIO13 && reg <= REG_GPIO_LAST) {
         int gidx = (int)(reg - REG_GPIO13);
+        if (!gpio_outputs_present(gidx)) {
+            ESP_LOGW(TAG, "GPIO reg 64+%d: канал удалён или пин у 1-Wire — запись игнорируется", gidx);
+            return;
+        }
         if (gpio_outputs_mode(gidx) == GPIO_OUT_MODE_PWM && value >= 2) {
             gpio_outputs_set_duty(gidx, (int)(value / 10));
         } else {

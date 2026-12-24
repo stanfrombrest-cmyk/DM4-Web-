@@ -97,14 +97,18 @@ void modules_btn_rs_set(int btn, bool en);
 bool modules_ow_rs_enabled(uint64_t addr);
 void modules_ow_rs_set(uint64_t addr, bool en);
 
-// Fix7: GPIO-выходы 13/14/21 — флаг MQTT (по умолчанию ВЫКЛ)
-#define GPIO_OUT_COUNT 3
-bool modules_gpio_mqtt_enabled(int idx);       // idx 0..2 (GPIO13/14/21)
+// Fix7: GPIO-выходы — флаг MQTT (по умолчанию ВЫКЛ).
+// Fix44: выходов СЕМЬ — GPIO13/14/21 («свои» выходы, idx 0..2) и пины
+// 1-Wire GPIO47/48/17/40 (idx 3..6), переделываемые в выходы на вкладке
+// «Выходы» (по умолчанию эти 4 пина заняты шинами 1-Wire; при переделке
+// шина на пине закрывается, на месте открывается выход). См. gpio_outputs.h.
+#define GPIO_OUT_COUNT 7
+bool modules_gpio_mqtt_enabled(int idx);       // idx 0..6
 void modules_gpio_mqtt_set(int idx, bool en);
 
 // Fix9: GPIO-выходы — комментарий (значок-блокнотик рядом с MQTT).
-//   namespace "chnames": gpc0..gpc2 (комментарии GPIO13/14/21)
-void modules_gpio_comment_get(int idx, char *out, size_t out_len); // idx 0..2
+//   namespace "chnames": gpc0..gpc6 (комментарии GPIO13/14/21/47/48/17/40)
+void modules_gpio_comment_get(int idx, char *out, size_t out_len); // idx 0..6
 void modules_gpio_comment_set(int idx, const char *comment);
 
 // ============================================

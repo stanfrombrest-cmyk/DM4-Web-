@@ -28,6 +28,7 @@
 
 #include "gpio_diag.h"
 #include "gpio_outputs.h"
+#include "modules.h"         // Fix44: GPIO_OUT_COUNT (7 выходов)
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -36,10 +37,6 @@
 #include <stdio.h>
 
 #define TAG "GPIO_DIAG"
-
-// проверяемые пины (в порядке вывода в таблице)
-static const int DIAG_OUT_IDX[3] = { 0, 1, 2 };          // GPIO13/14/21
-static const int DIAG_OW_PINS[4] = { 47, 48, 17, 40 };   // 1-Wire
 
 // --------------------------------------------
 // helpers
@@ -226,36 +223,37 @@ static void diag_1wire(gpio_diag_row_t *r)
 }
 
 // --------------------------------------------
-// полный прогон
-// --------------------------------------------
+// полный прогон.
+// Fix44: один список по ВСЕМ выходам (idx 0..6): пины 47/48/17/40,
+// переделанные в выход, тестируются как выходы (драйв-тест с выпуском
+// уровней), а не переделанные — как линии 1-Wire (только подтяжки).
+// =================================------------
 esp_err_t gpio_diag_run_all(gpio_diag_row_t *rows, int max, int *count)
 {
     if (!rows || max < GPIO_DIAG_ROWS_MAX || !count) return ESP_ERR_INVALID_ARG;
     int n = 0;
 
-    for (int i = 0; i < 3 && n < max; i++) {
+    for (int idx = 0; idx < GPIO_OUT_COUNT && n < max; idx++) {
         gpio_diag_row_t *r = &rows[n++];
         memset(r, 0, sizeof(*r));
-        r->pin = GPIO_OUT_PINS[i];
-        r->kind = GPIO_DIAG_KIND_OUT;
-        r->idx = DIAG_OUT_IDX[i];
+        r->pin = GPIO_OUT_PINS[idx];
+        r->idx = idx;
         r->pu = r->pd = r->drv_hi = r->drv_lo = -1;
-        diag_output(r);
-        ESP_LOGI(TAG, "GPIO%d (%s): подтяжка↑=%d подтяжка↓=%d 3.3В→%d 0В→%d — %s",
-                 r->pin, r->mode_str, r->pu, r->pd, r->drv_hi, r->drv_lo,
-                 r->ok ? "OK" : r->verdict);
-    }
 
-    for (int i = 0; i < 4 && n < max; i++) {
-        gpio_diag_row_t *r = &rows[n++];
-        memset(r, 0, sizeof(*r));
-        r->pin = DIAG_OW_PINS[i];
-        r->kind = GPIO_DIAG_KIND_1W;
-        r->idx = -1;
-        r->pu = r->pd = -1;
-        diag_1wire(r);
-        ESP_LOGI(TAG, "GPIO%d (1-Wire): платная подтяжка=%d внутренняя=%d — %s",
-                 r->pin, r->pu, r->pd, r->ok ? "OK" : r->verdict);
+        if (gpio_outputs_is_shared(idx) && !gpio_outputs_present(idx)) {
+            // пин 47/48/17/40 не переделен в выход — тестируем как линию 1-Wire
+            r->kind = GPIO_DIAG_KIND_1W;
+            diag_1wire(r);
+            ESP_LOGI(TAG, "GPIO%d (1-Wire): платная подтяжка=%d внутренняя=%d — %s",
+                     r->pin, r->pu, r->pd, r->ok ? "OK" : r->verdict);
+        } else {
+            // «свой» выход 13/14/21 или переделанный в выход пин 1-Wire
+            r->kind = GPIO_DIAG_KIND_OUT;
+            diag_output(r);
+            ESP_LOGI(TAG, "GPIO%d (%s): подтяжка↑=%d подтяжка↓=%d 3.3В→%d 0В→%d — %s",
+                     r->pin, r->mode_str, r->pu, r->pd, r->drv_hi, r->drv_lo,
+                     r->ok ? "OK" : r->verdict);
+        }
     }
 
     *count = n;

@@ -4,11 +4,20 @@
 //                  Fix26: + удаление канала («Удалить»/«Вернуть»)
 //                  Fix39: + переходы ВКЛ/ВЫКЛ (плавный фейд ШИМ)
 //                         + поведение при перезагрузке (на канал)
+//                  Fix44: + пины 1-Wire 47/48/17/40 как выходы (переделка)
+//                         + динамическое распределение LEDC-таймеров
 //
-// Для каждого из трёх пинов на вкладке «Выходы» выбирается режим:
+// Для каждого пина на вкладке «Выходы» выбирается режим:
 //   - «Сухой контакт» — обычный GPIO Вкл/Выкл (как было до Fix25);
 //   - «ШИМ (PWM)»     — аппаратный ШИМ LEDC: яркость 0..100 %,
 //     частота и разрешение настраиваются отдельно для каждого канала.
+//
+// Fix44: выходов СЕМЬ: GPIO13/14/21 (idx 0..2 — «свои» выходы, как было)
+// и GPIO47/48/17/40 (idx 3..6 — пины 1-Wire, по умолчанию заняты шинами
+// DS18B20). Пин 47/48/17/40 переделывается в выход на вкладке «Выходы»:
+// шина 1-Wire на нём закрывается (onewire_manager_bus_detach), выход
+// открывается с прежними настройками; «Удалить» возвращает пин шине
+// 1-Wire (onewire_manager_bus_attach, датчики ищутся заново).
 //
 // Fix39: у каждого канала задаются:
 //   - переход ВКЛ / переход ВЫКЛ — время ПОЛНОГО хода яркости 0->100 %
@@ -19,15 +28,24 @@
 //     по умолчанию «восстановить» (как раньше: состояние из NVS).
 //
 // Fix26: канал можно удалить — пин переводится в высокоимпедансный
-// ввод и освобождается, канал исчезает с вкладки, из Home Assistant
+// ввод и освобождается («свои» выходы) или возвращается шине 1-Wire
+// (переделанные пины, Fix44). Канал исчезает с вкладки, из Home Assistant
 // и из регистра Modbus (читается 0, записи игнорируются). Настройки
-// остаются в NVS (ключ e0..e2 = 0), поэтому «Вернуть выход» восстанав-
+// остаются в NVS (ключ e0..e6 = 0), поэтому «Вернуть выход» восстанав-
 // ливает канал с прежними режимом/частотой/разрешением/яркостью.
 //
-// LEDC ESP32-S3: 8 каналов и 4 таймера в low speed mode. Каждому выходу
-// выделяется свой таймер и канал (GPIO13 -> timer0/ch0, GPIO14 ->
-// timer1/ch1, GPIO21 -> timer2/ch2), поэтому частоту и разрешение можно
-// менять независимо, не задевая соседние выходы.
+// LEDC ESP32-S3: 8 каналов и 4 таймера в low speed mode. Fix44: канал
+// ШИМ = индекс выхода (LEDC_CHANNEL_0..6), а таймеры выделяются
+// ДИНАМИЧЕСКИ (до Fix44 таймер был жёстко привязан к индексу):
+//   1) если уже есть таймер с той же парой «частота+разрешение» — канал
+//      присоединяется к нему (несколько каналов могут делить таймер);
+//   2) иначе берётся свободный таймер;
+//   3) если свободных нет, но канал сидит на своём таймере один —
+//      таймер перенастраивается под новую пару;
+//   4) иначе ошибка «нет свободного LEDC-таймера»: независимых частот
+//      ШИМ одновременно не больше 4 (ограничение периферии ESP32-S3).
+// До Fix44 поведение полностью сохраняется: три канала с разными
+// настройками получат таймеры 0/1/2, как и раньше.
 //
 // Ограничение LEDC: счётчик считает 2^разрешение тиков за период, поэтому
 // частота не может быть выше 80 МГц / 2^разрешение (при 10 битах — 78 кГц,
@@ -37,6 +55,7 @@
 
 #include "gpio_outputs.h"
 #include "modules.h"
+#include "onewire_manager.h"   // Fix44: attach/detach шины при переделке пина
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "nvs.h"
@@ -52,6 +71,12 @@
 
 #define GPIO_NVS_NAMESPACE "gpioout"
 
+/* Fix44: размер статуса должен совпадать с числом выходов */
+_Static_assert(GPIO_OUT_COUNT == (int)(sizeof(GPIO_OUT_PINS) / sizeof(GPIO_OUT_PINS[0])),
+               "GPIO_OUT_COUNT must match GPIO_OUT_PINS size");
+_Static_assert(sizeof(((dm4_status_t *)0)->gpio_out) / sizeof(((dm4_status_t *)0)->gpio_out[0]) == GPIO_OUT_COUNT,
+               "dm4_status_t gpio arrays must be sized GPIO_OUT_COUNT");
+
 // Fix39: плавный фейд ШИМ
 #define GPIO_RAMP_TICK_MS       20      // тик задачи фейда, мс
 #define GPIO_RAMP_INSTANT_RATE  5000.0f // %/с — «мгновенно» (один тик)
@@ -59,28 +84,38 @@
 #define GPIO_BOOT_OFF       0           // после перезагрузки выключен
 #define GPIO_BOOT_RESTORE   1           // восстановить состояние до перезагрузки
 
-// LEDC ESP32-S3: низкоскоростной режим; выход -> свой таймер и канал
+// LEDC ESP32-S3: низкоскоростной режим. Fix44: канал ШИМ = индекс выхода
+// (LEDC_CHANNEL_0..6), таймер — динамический (см. s_tmr_* ниже).
 #define PWM_SPEED_MODE  LEDC_LOW_SPEED_MODE
-static const ledc_timer_t   PWM_TIMER[3]   = { LEDC_TIMER_0, LEDC_TIMER_1, LEDC_TIMER_2 };
-static const ledc_channel_t PWM_CHANNEL[3] = { LEDC_CHANNEL_0, LEDC_CHANNEL_1, LEDC_CHANNEL_2 };
+#define PWM_TIMER_MAX   4      // LEDC_TIMER_0..3
 
-static bool            s_on[3]   = { false, false, false };
-static gpio_out_mode_t s_mode[3] = { GPIO_OUT_MODE_DRY, GPIO_OUT_MODE_DRY, GPIO_OUT_MODE_DRY };
-static int             s_freq[3] = { GPIO_PWM_FREQ_DEFAULT, GPIO_PWM_FREQ_DEFAULT, GPIO_PWM_FREQ_DEFAULT };
-static int             s_bits[3] = { GPIO_PWM_BITS_DEFAULT, GPIO_PWM_BITS_DEFAULT, GPIO_PWM_BITS_DEFAULT };
-static int             s_duty[3] = { GPIO_PWM_DUTY_DEFAULT, GPIO_PWM_DUTY_DEFAULT, GPIO_PWM_DUTY_DEFAULT };
-// Fix26: канал на месте? удалённый канал не управляется и пин свободен
-static bool            s_present[3] = { true, true, true };
+// Fix44: динамическое распределение LEDC-таймеров. Каналы с одинаковой
+// парой «частота+разрешение» делят один таймер; независимых пар не больше 4.
+static int8_t  s_tmr_of[GPIO_OUT_COUNT] = { -1, -1, -1, -1, -1, -1, -1 }; // таймер канала (-1 — нет)
+static bool    s_tmr_used[PWM_TIMER_MAX] = { false, false, false, false };
+static int     s_tmr_freq[PWM_TIMER_MAX];
+static int     s_tmr_bits[PWM_TIMER_MAX];
+static uint8_t s_tmr_refs[PWM_TIMER_MAX];
+
+static bool            s_on[GPIO_OUT_COUNT];
+static gpio_out_mode_t s_mode[GPIO_OUT_COUNT];
+static int             s_freq[GPIO_OUT_COUNT];
+static int             s_bits[GPIO_OUT_COUNT];
+static int             s_duty[GPIO_OUT_COUNT];
+/* Fix26/Fix44: канал на месте? Для idx 0..2 по умолчанию true (как было);
+   для общих пинов 47/48/17/40 (idx 3..6) по умолчанию false — пин занят
+   шиной 1-Wire, переделывается в выход на вкладке «Выходы». */
+static bool            s_present[GPIO_OUT_COUNT] = { true, true, true, false, false, false, false };
 
 /* Fix39: переходы и поведение при перезагрузке (на канал) */
-static uint16_t s_ton10[3]     = { 0, 0, 0 };    // переход ВКЛ, десятые секунды (0..100, 0 = мгновенно)
-static uint16_t s_toff10[3]    = { 0, 0, 0 };    // переход ВЫКЛ, десятые секунды
-static uint8_t  s_boot_mode[3] = { GPIO_BOOT_RESTORE, GPIO_BOOT_RESTORE, GPIO_BOOT_RESTORE };
+static uint16_t s_ton10[GPIO_OUT_COUNT];    // переход ВКЛ, десятые секунды (0..100, 0 = мгновенно)
+static uint16_t s_toff10[GPIO_OUT_COUNT];   // переход ВЫКЛ, десятые секунды
+static uint8_t  s_boot_mode[GPIO_OUT_COUNT];
 
 /* Fix41: канал был восстановлен при загрузке как ВКЛЮЧЕННЫЙ (bt=RESTORE и
    в NVS было g=1). Автосброс правил при старте такие каналы не трогает —
    «как до перезагрузки» важнее автосброса. */
-static bool     s_boot_restored_on[3] = { false, false, false };
+static bool     s_boot_restored_on[GPIO_OUT_COUNT];
 
 /* Fix41: окно приоритета восстановления: 10 с после загрузки MQTT-команды и
    команды соседа не гасят восстановленные GPIO-выходы. Веб и кнопки — нет. */
@@ -90,7 +125,7 @@ static int64_t  s_boot_ms = 0;
 /* Fix43: пин занят самопроверкой (gpio_diag): на ~100 мс команды
    автоматизации/MQTT/сети на этот канал отклоняются, чтобы тест шёл
    по чистому паду и не был перебит сменой режима/уровня */
-static bool     s_diag_busy[3] = { false, false, false };
+static bool     s_diag_busy[GPIO_OUT_COUNT];
 
 /* Fix39: плавный фейд ШИМ: применённый уровень и цель, по каналу */
 typedef struct {
@@ -98,10 +133,61 @@ typedef struct {
     float target;   // цель, %
     bool  active;   // фейд идёт
 } gpio_ramp_t;
-static gpio_ramp_t s_ramp[3] = { {0, 0, false}, {0, 0, false}, {0, 0, false} };
+static gpio_ramp_t s_ramp[GPIO_OUT_COUNT];
 
 static dm4_status_t *s_status = NULL;
 static SemaphoreHandle_t s_lock = NULL;
+
+// --------------------------------------------
+// Fix44: динамическое распределение LEDC-таймеров.
+// Вызывается под s_lock (лезет в общие таблицы таймеров).
+// --------------------------------------------
+// освободить таймер канала (при уходе из ШИМ)
+static void tmr_release(int idx)
+{
+    int t = s_tmr_of[idx];
+    if (t < 0 || t >= PWM_TIMER_MAX) { s_tmr_of[idx] = -1; return; }
+    if (s_tmr_refs[t] > 0) s_tmr_refs[t]--;
+    if (s_tmr_refs[t] == 0) s_tmr_used[t] = false;
+    s_tmr_of[idx] = -1;
+}
+
+// выделить таймер каналу под пару freq/bits:
+//   1) таймер с той же парой (можно свой — пара совпадает);
+//   2) свободный таймер;
+//   3) свой таймер, если канал сидит на нём один (пере-настройка);
+//   4) -1 — нет свободного таймера.
+static int tmr_alloc(int idx, int freq, int bits)
+{
+    int old = s_tmr_of[idx];
+    // 1. таймер с той же парой настроек
+    for (int t = 0; t < PWM_TIMER_MAX; t++) {
+        if (!s_tmr_used[t] || s_tmr_freq[t] != freq || s_tmr_bits[t] != bits) continue;
+        if (t == old) return t;                       // настройки не менялись
+        if (old >= 0) tmr_release(idx);               // переехать со старого
+        s_tmr_of[idx] = (int8_t)t;
+        s_tmr_refs[t]++;
+        return t;
+    }
+    // 2. свободный таймер
+    for (int t = 0; t < PWM_TIMER_MAX; t++) {
+        if (s_tmr_used[t]) continue;
+        if (old >= 0) tmr_release(idx);
+        s_tmr_used[t]  = true;
+        s_tmr_freq[t]  = freq;
+        s_tmr_bits[t]  = bits;
+        s_tmr_refs[t]  = 1;
+        s_tmr_of[idx]  = (int8_t)t;
+        return t;
+    }
+    // 3. свой таймер, если канал единственный на нём
+    if (old >= 0 && s_tmr_refs[old] == 1) {
+        s_tmr_freq[old] = freq;
+        s_tmr_bits[old] = bits;
+        return old;
+    }
+    return -1;   // не хватило таймеров (максимум 4 независимых пары)
+}
 
 // Отразить состояние в общий статус (для /api/status и slave-регистров)
 static void reflect(int idx)
@@ -112,7 +198,7 @@ static void reflect(int idx)
     s_status->gpio_freq[idx] = (uint32_t)s_freq[idx];
     s_status->gpio_bits[idx] = (uint8_t)s_bits[idx];
     s_status->gpio_duty[idx] = (uint8_t)s_duty[idx];
-    s_status->gpio_present[idx] = s_present[idx];                    // Fix26
+    s_status->gpio_present[idx] = s_present[idx];                    // Fix26/Fix44: false для общих пинов = у 1-Wire
 }
 
 // duty в единицах LEDC-счётчика из процентов
@@ -130,7 +216,8 @@ static uint32_t duty_counts(int idx, int pct)
 static void hw_apply_dry(int idx)
 {
     // если пин был отдан LEDC — вернуть его обычному GPIO
-    ledc_stop(PWM_SPEED_MODE, PWM_CHANNEL[idx], 0);
+    ledc_stop(PWM_SPEED_MODE, (ledc_channel_t)idx, 0);   // Fix44: канал = idx
+    tmr_release(idx);                                    // Fix44: таймер освободился
 
     gpio_config_t io = {
         .pin_bit_mask = (1ULL << GPIO_OUT_PINS[idx]),
@@ -154,10 +241,20 @@ static void hw_apply_dry(int idx)
 // --------------------------------------------
 static esp_err_t hw_apply_pwm(int idx)
 {
+    /* Fix44: динамический таймер — тот же пара «частота+разрешение»,
+       свободный или свой единоличный; -1 = не хватило таймеров */
+    int t = tmr_alloc(idx, s_freq[idx], s_bits[idx]);
+    if (t < 0 || t >= PWM_TIMER_MAX) {
+        ESP_LOGE(TAG, "GPIO%d: не хватило LEDC-таймера для %d Гц/%d бит "
+                      "(независимых частот ШИМ не больше %d)",
+                 GPIO_OUT_PINS[idx], s_freq[idx], s_bits[idx], PWM_TIMER_MAX);
+        return ESP_ERR_NO_MEM;
+    }
+
     ledc_timer_config_t timer_conf = {
         .speed_mode      = PWM_SPEED_MODE,
         .duty_resolution = (ledc_timer_bit_t)s_bits[idx],
-        .timer_num       = PWM_TIMER[idx],
+        .timer_num       = (ledc_timer_t)t,
         .freq_hz         = (uint32_t)s_freq[idx],
         .clk_cfg         = LEDC_AUTO_CLK,
     };
@@ -171,9 +268,9 @@ static esp_err_t hw_apply_pwm(int idx)
     ledc_channel_config_t ch_conf = {
         .gpio_num   = GPIO_OUT_PINS[idx],
         .speed_mode = PWM_SPEED_MODE,
-        .channel    = PWM_CHANNEL[idx],
+        .channel    = (ledc_channel_t)idx,            // Fix44: канал = idx
         .intr_type  = LEDC_INTR_DISABLE,
-        .timer_sel  = PWM_TIMER[idx],
+        .timer_sel  = (ledc_timer_t)t,
         .duty       = s_on[idx] ? duty_counts(idx, s_duty[idx]) : 0,
         .hpoint     = 0,
         .flags.output_invert = 0,
@@ -188,9 +285,9 @@ static esp_err_t hw_apply_pwm(int idx)
        выключенном выходе — драйвер MOSFET не приоткрывается от наводок. */
     gpio_pullup_dis((gpio_num_t)GPIO_OUT_PINS[idx]);
     gpio_pulldown_en((gpio_num_t)GPIO_OUT_PINS[idx]);
-    ESP_LOGI(TAG, "GPIO%d: ШИМ %s — %d Гц, %d бит, яркость %d %%",
+    ESP_LOGI(TAG, "GPIO%d: ШИМ %s — %d Гц, %d бит, яркость %d %% (LEDC timer %d)",
              GPIO_OUT_PINS[idx], s_on[idx] ? "ВКЛ" : "выкл",
-             s_freq[idx], s_bits[idx], s_on[idx] ? s_duty[idx] : 0);
+             s_freq[idx], s_bits[idx], s_on[idx] ? s_duty[idx] : 0, t);
     return ESP_OK;
 }
 
@@ -204,7 +301,15 @@ static void hw_apply(int idx)
             // откатываем канал в безопасные настройки по умолчанию
             s_freq[idx] = GPIO_PWM_FREQ_DEFAULT;
             s_bits[idx] = GPIO_PWM_BITS_DEFAULT;
-            hw_apply_pwm(idx);
+            if (hw_apply_pwm(idx) != ESP_OK) {
+                /* Fix44: даже с настройками по умолчанию таймера нет —
+                   оставляем канал в сухом контакте как самый безопасный
+                   вариант (LEDC для него всё равно остановлен). */
+                s_mode[idx] = GPIO_OUT_MODE_DRY;
+                hw_apply_dry(idx);
+                ESP_LOGE(TAG, "GPIO%d: ШИМ не настроен — канал переведён в сухой контакт",
+                         GPIO_OUT_PINS[idx]);
+            }
         }
     } else {
         hw_apply_dry(idx);
@@ -244,8 +349,8 @@ static void ramp_start_locked(int idx, float target)
         s_ramp[idx].target = target;
         s_ramp[idx].active = false;
         uint32_t d = duty_counts(idx, (int)(target + 0.5f));
-        ledc_set_duty(PWM_SPEED_MODE, PWM_CHANNEL[idx], d);
-        ledc_update_duty(PWM_SPEED_MODE, PWM_CHANNEL[idx]);
+        ledc_set_duty(PWM_SPEED_MODE, (ledc_channel_t)idx, d);
+        ledc_update_duty(PWM_SPEED_MODE, (ledc_channel_t)idx);
         return;
     }
     s_ramp[idx].target = target;
@@ -257,10 +362,10 @@ static void ramp_task(void *pv)
     TickType_t last_wake = xTaskGetTickCount();
     while (1) {
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(GPIO_RAMP_TICK_MS));
-        bool finished[3] = { false, false, false };
+        bool finished[GPIO_OUT_COUNT] = { false };
 
         if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < GPIO_OUT_COUNT; i++) {
             if (!s_ramp[i].active) continue;
             // канал удалён или выведен из ШИМ — фейд немедленно прекращаем
             if (!s_present[i] || s_mode[i] != GPIO_OUT_MODE_PWM) {
@@ -277,21 +382,21 @@ static void ramp_task(void *pv)
                                 ? s_ramp[i].target : s_ramp[i].cur - step;
             }
             uint32_t d = duty_counts(i, (int)(s_ramp[i].cur + 0.5f));
-            ledc_set_duty(PWM_SPEED_MODE, PWM_CHANNEL[i], d);
-            ledc_update_duty(PWM_SPEED_MODE, PWM_CHANNEL[i]);
+            ledc_set_duty(PWM_SPEED_MODE, (ledc_channel_t)i, d);
+            ledc_update_duty(PWM_SPEED_MODE, (ledc_channel_t)i);
             if (s_ramp[i].cur == s_ramp[i].target) {
                 s_ramp[i].active = false;
                 finished[i] = true;              // итоговая яркость — в NVS
             }
         }
         if (s_status) {
-            for (int i = 0; i < 3; i++) {
+            for (int i = 0; i < GPIO_OUT_COUNT; i++) {
                 if (s_ramp[i].active) s_status->gpio_duty[i] = (uint8_t)(s_ramp[i].cur + 0.5f);
             }
         }
         if (s_lock) xSemaphoreGive(s_lock);
 
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < GPIO_OUT_COUNT; i++) {
             if (finished[i]) nvs_save(i);        // NVS под своим локом внутри
         }
     }
@@ -328,10 +433,32 @@ void gpio_outputs_init(dm4_status_t *status)
     s_status = status;
     if (s_lock == NULL) s_lock = xSemaphoreCreateMutex();
 
+    /* Fix44: настройки по умолчанию для ВСЕХ каналов (массивы больше не
+       имеют статических инициализаторов для 7 элементов) */
+    for (int i = 0; i < GPIO_OUT_COUNT; i++) {
+        s_on[i]            = false;
+        s_mode[i]          = GPIO_OUT_MODE_DRY;
+        s_freq[i]          = GPIO_PWM_FREQ_DEFAULT;
+        s_bits[i]          = GPIO_PWM_BITS_DEFAULT;
+        s_duty[i]          = GPIO_PWM_DUTY_DEFAULT;
+        s_ton10[i]         = 0;
+        s_toff10[i]        = 0;
+        s_boot_mode[i]     = GPIO_BOOT_RESTORE;
+        s_boot_restored_on[i] = false;
+        s_diag_busy[i]     = false;
+        s_ramp[i].cur = s_ramp[i].target = 0.0f;
+        s_ramp[i].active = false;
+        s_tmr_of[i]        = -1;
+        /* состав каналов: для общих пинов 47/48/17/40 по умолчанию false
+           (пин у 1-Wire); ключ NVS e%d ниже переопределит, если пин был
+           переделен в выход (e=1) или «свой» выход удалён (e=0) */
+        s_present[i] = (i < GPIO_OUT_BASE_COUNT);
+    }
+
     // Восстановление последнего состояния и настроек из NVS
     nvs_handle_t h;
     if (nvs_open(GPIO_NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < GPIO_OUT_COUNT; i++) {
             uint8_t v = 0;
             char key[8];
             // Fix26: канал на месте? ключ отсутствует у обновлений с прошлых
@@ -375,7 +502,7 @@ void gpio_outputs_init(dm4_status_t *status)
     /* Fix39: «после перезагрузки выключен» (bt=0) — состояние из NVS
        игнорируется, канал включается погашенным. По умолчанию (bt=1)
        состояние восстанавливается, как раньше. */
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < GPIO_OUT_COUNT; i++) {
         s_boot_restored_on[i] = false;   /* Fix41 */
         if (s_boot_mode[i] == GPIO_BOOT_OFF) {
             if (s_on[i]) {
@@ -393,14 +520,20 @@ void gpio_outputs_init(dm4_status_t *status)
         s_ramp[i].active = false;
     }
 
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < GPIO_OUT_COUNT; i++) {
         if (s_present[i]) {
             hw_apply(i);                     // Fix26: удалённый канал железа не трогаем
         }
         reflect(i);
         if (!s_present[i]) {
-            ESP_LOGI(TAG, "GPIO%d (idx %d): канал удалён — пин свободен (вернуть: вкладка «Выходы»)",
-                     GPIO_OUT_PINS[i], i);
+            if (gpio_outputs_is_shared(i)) {
+                /* Fix44: общий пин не переделен в выход — работает шина 1-Wire */
+                ESP_LOGI(TAG, "GPIO%d (idx %d): пин занят шиной 1-Wire (переделать в выход: вкладка «Выходы»)",
+                         GPIO_OUT_PINS[i], i);
+            } else {
+                ESP_LOGI(TAG, "GPIO%d (idx %d): канал удалён — пин свободен (вернуть: вкладка «Выходы»)",
+                         GPIO_OUT_PINS[i], i);
+            }
         }
     }
 
@@ -412,7 +545,7 @@ void gpio_outputs_init(dm4_status_t *status)
 
 void gpio_outputs_set(int idx, bool on)
 {
-    if (idx < 0 || idx >= 3) return;
+    if (idx < 0 || idx >= GPIO_OUT_COUNT) return;
     if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
     if (!s_present[idx]) {                   // Fix26: канал удалён — управлять нельзя
         if (s_lock) xSemaphoreGive(s_lock);
@@ -443,22 +576,23 @@ void gpio_outputs_set(int idx, bool on)
 
 void gpio_outputs_toggle(int idx)
 {
-    if (idx < 0 || idx >= 3) return;
+    if (idx < 0 || idx >= GPIO_OUT_COUNT) return;
     gpio_outputs_set(idx, !gpio_outputs_get(idx));
 }
 
 bool gpio_outputs_get(int idx)
 {
-    if (idx < 0 || idx >= 3) return false;
+    if (idx < 0 || idx >= GPIO_OUT_COUNT) return false;
     if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
-    bool v = s_on[idx];
+    /* Fix44: пин у 1-Wire (idx 3..6, present=false) состояния не имеет */
+    bool v = s_present[idx] ? s_on[idx] : false;
     if (s_lock) xSemaphoreGive(s_lock);
     return v;
 }
 
 int gpio_outputs_pin(int idx)
 {
-    if (idx < 0 || idx >= 3) return -1;
+    if (idx < 0 || idx >= GPIO_OUT_COUNT) return -1;
     return GPIO_OUT_PINS[idx];
 }
 
@@ -466,7 +600,7 @@ int gpio_outputs_pin(int idx)
 
 gpio_out_mode_t gpio_outputs_mode(int idx)
 {
-    if (idx < 0 || idx >= 3) return GPIO_OUT_MODE_DRY;
+    if (idx < 0 || idx >= GPIO_OUT_COUNT) return GPIO_OUT_MODE_DRY;
     if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
     gpio_out_mode_t m = s_mode[idx];
     if (s_lock) xSemaphoreGive(s_lock);
@@ -475,7 +609,7 @@ gpio_out_mode_t gpio_outputs_mode(int idx)
 
 int gpio_outputs_freq(int idx)
 {
-    if (idx < 0 || idx >= 3) return GPIO_PWM_FREQ_DEFAULT;
+    if (idx < 0 || idx >= GPIO_OUT_COUNT) return GPIO_PWM_FREQ_DEFAULT;
     if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
     int v = s_freq[idx];
     if (s_lock) xSemaphoreGive(s_lock);
@@ -484,7 +618,7 @@ int gpio_outputs_freq(int idx)
 
 int gpio_outputs_bits(int idx)
 {
-    if (idx < 0 || idx >= 3) return GPIO_PWM_BITS_DEFAULT;
+    if (idx < 0 || idx >= GPIO_OUT_COUNT) return GPIO_PWM_BITS_DEFAULT;
     if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
     int v = s_bits[idx];
     if (s_lock) xSemaphoreGive(s_lock);
@@ -493,7 +627,7 @@ int gpio_outputs_bits(int idx)
 
 int gpio_outputs_duty(int idx)
 {
-    if (idx < 0 || idx >= 3) return 0;
+    if (idx < 0 || idx >= GPIO_OUT_COUNT) return 0;
     if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
     int v = s_duty[idx];
     if (s_lock) xSemaphoreGive(s_lock);
@@ -512,7 +646,7 @@ bool gpio_outputs_freq_bits_ok(int freq, int bits, int *max_freq)
 
 esp_err_t gpio_outputs_configure(int idx, gpio_out_mode_t mode, int freq, int bits)
 {
-    if (idx < 0 || idx >= 3) return ESP_ERR_INVALID_ARG;
+    if (idx < 0 || idx >= GPIO_OUT_COUNT) return ESP_ERR_INVALID_ARG;
     if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
     bool present = s_present[idx];           // Fix26: удалённый канал не конфигурируем
     if (s_lock) xSemaphoreGive(s_lock);
@@ -545,7 +679,7 @@ esp_err_t gpio_outputs_configure(int idx, gpio_out_mode_t mode, int freq, int bi
 
 void gpio_outputs_set_duty(int idx, int pct)
 {
-    if (idx < 0 || idx >= 3) return;
+    if (idx < 0 || idx >= GPIO_OUT_COUNT) return;
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
 
@@ -571,29 +705,49 @@ void gpio_outputs_set_duty(int idx, int pct)
              s_ramp[idx].active ? " — плавно" : "");
 }
 
-// --- Fix26: удаление канала и возврат ---
+// --- Fix26/Fix44: удаление канала и возврат ---
 
 bool gpio_outputs_present(int idx)
 {
-    if (idx < 0 || idx >= 3) return false;
+    if (idx < 0 || idx >= GPIO_OUT_COUNT) return false;
     if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
     bool p = s_present[idx];
     if (s_lock) xSemaphoreGive(s_lock);
     return p;
 }
 
+// Fix44: общий ли пин (idx 3..6 — клеммы 1-Wire 47/48/17/40)?
+bool gpio_outputs_is_shared(int idx)
+{
+    return (idx >= GPIO_OUT_BASE_COUNT && idx < GPIO_OUT_COUNT);
+}
+
+// Fix44: занят ли ЭТОТ GPIO настроенным выходом? Для onewire_manager:
+// шина на пине не создаётся, если пин отдан выходу.
+bool gpio_outputs_pin_is_output_gpio(int gpio)
+{
+    bool used = false;
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < GPIO_OUT_COUNT; i++) {
+        if (GPIO_OUT_PINS[i] == gpio && s_present[i]) { used = true; break; }
+    }
+    if (s_lock) xSemaphoreGive(s_lock);
+    return used;
+}
+
 void gpio_outputs_remove(int idx)
 {
-    if (idx < 0 || idx >= 3) return;
+    if (idx < 0 || idx >= GPIO_OUT_COUNT) return;
     if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (!s_present[idx]) {                       // уже удалён
+    if (!s_present[idx]) {                       // уже удалён / уже у 1-Wire
         if (s_lock) xSemaphoreGive(s_lock);
         return;
     }
     s_on[idx] = false;
     if (s_mode[idx] == GPIO_OUT_MODE_PWM) {
-        ledc_stop(PWM_SPEED_MODE, PWM_CHANNEL[idx], 0);   // ШИМ на пине останавливаем
+        ledc_stop(PWM_SPEED_MODE, (ledc_channel_t)idx, 0);   // ШИМ на пине останавливаем
     }
+    tmr_release(idx);                            // Fix44: таймер освободился
     // Пин -> высокоимпедансный ввод: выход «отстёгнут» от GPIO-матрицы,
     // внешний прибор/провод к пину ничего не получит. gpio_reset_pin
     // возвращает пин в состояние по умолчанию (ввод, без подтяжек).
@@ -601,14 +755,29 @@ void gpio_outputs_remove(int idx)
     s_present[idx] = false;
     reflect(idx);
     nvs_save(idx);                               // e%d = 0; настройки m/f/r/d сохранены
+    bool shared = gpio_outputs_is_shared(idx);   // Fix44: вернуть пин 1-Wire?
     if (s_lock) xSemaphoreGive(s_lock);
-    ESP_LOGW(TAG, "GPIO%d: выход УДАЛЁН — пин освобождён (вернуть: вкладка «Выходы» → «Вернуть выход»)",
-             GPIO_OUT_PINS[idx]);
+    if (shared) {
+        /* Fix44: пин 47/48/17/40 передан шине 1-Wire — шина открывается
+           заново, датчики ищутся автоматически (вне s_lock — там свой лок) */
+        onewire_manager_bus_attach(idx - GPIO_OUT_BASE_COUNT);
+        ESP_LOGW(TAG, "GPIO%d: выход УДАЛЁН — пин возвращён шине 1-Wire (переделать в выход: вкладка «Выходы»)",
+                 GPIO_OUT_PINS[idx]);
+    } else {
+        ESP_LOGW(TAG, "GPIO%d: выход УДАЛЁН — пин освобождён (вернуть: вкладка «Выходы» → «Вернуть выход»)",
+                 GPIO_OUT_PINS[idx]);
+    }
 }
 
 void gpio_outputs_restore(int idx)
 {
-    if (idx < 0 || idx >= 3) return;
+    if (idx < 0 || idx >= GPIO_OUT_COUNT) return;
+    if (gpio_outputs_is_shared(idx)) {
+        /* Fix44: переделка пина 1-Wire в выход — сначала закрываем шину
+           (RMT отпускает пин), затем открываем выход. Если модуль 1-Wire
+           выключен или шины не было — no-op. */
+        onewire_manager_bus_detach(idx - GPIO_OUT_BASE_COUNT);
+    }
     if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
     if (s_present[idx]) {                        // уже на месте
         if (s_lock) xSemaphoreGive(s_lock);
@@ -622,10 +791,17 @@ void gpio_outputs_restore(int idx)
     reflect(idx);
     nvs_save(idx);                               // e%d = 1
     if (s_lock) xSemaphoreGive(s_lock);
-    ESP_LOGI(TAG, "GPIO%d: выход ВЕРНУТ (%s, %d Гц, %d бит, яркость %d %%)",
-             GPIO_OUT_PINS[idx],
-             (s_mode[idx] == GPIO_OUT_MODE_PWM) ? "ШИМ" : "сухой контакт",
-             s_freq[idx], s_bits[idx], s_duty[idx]);
+    if (gpio_outputs_is_shared(idx)) {
+        ESP_LOGI(TAG, "GPIO%d: ПИН ПЕРЕДЕЛАН В ВЫХОД (%s, %d Гц, %d бит, яркость %d %%) — шина 1-Wire на пине закрыта",
+                 GPIO_OUT_PINS[idx],
+                 (s_mode[idx] == GPIO_OUT_MODE_PWM) ? "ШИМ" : "сухой контакт",
+                 s_freq[idx], s_bits[idx], s_duty[idx]);
+    } else {
+        ESP_LOGI(TAG, "GPIO%d: выход ВЕРНУТ (%s, %d Гц, %d бит, яркость %d %%)",
+                 GPIO_OUT_PINS[idx],
+                 (s_mode[idx] == GPIO_OUT_MODE_PWM) ? "ШИМ" : "сухой контакт",
+                 s_freq[idx], s_bits[idx], s_duty[idx]);
+    }
 }
 
 // ============================================
@@ -637,7 +813,7 @@ void gpio_outputs_restore(int idx)
 // ============================================
 esp_err_t gpio_outputs_conf_set(int idx, float ton_s, float toff_s, int boot_mode)
 {
-    if (idx < 0 || idx >= 3) return ESP_ERR_INVALID_ARG;
+    if (idx < 0 || idx >= GPIO_OUT_COUNT) return ESP_ERR_INVALID_ARG;
     if (ton_s  < 0.0f || ton_s  > 10.0f) return ESP_ERR_INVALID_ARG;
     if (toff_s < 0.0f || toff_s > 10.0f) return ESP_ERR_INVALID_ARG;
 
@@ -656,7 +832,7 @@ esp_err_t gpio_outputs_conf_set(int idx, float ton_s, float toff_s, int boot_mod
 
 void gpio_outputs_conf_get(int idx, float *ton_s, float *toff_s, int *boot_mode)
 {
-    if (idx < 0 || idx >= 3) return;
+    if (idx < 0 || idx >= GPIO_OUT_COUNT) return;
     if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
     if (ton_s)     *ton_s     = s_ton10[idx] / 10.0f;
     if (toff_s)    *toff_s    = s_toff10[idx] / 10.0f;
@@ -669,7 +845,7 @@ void gpio_outputs_conf_get(int idx, float *ton_s, float *toff_s, int *boot_mode)
 // иначе сохранённое состояние уничтожалось каждую загрузку.
 bool gpio_outputs_boot_restored(int idx)
 {
-    if (idx < 0 || idx >= 3) return false;
+    if (idx < 0 || idx >= GPIO_OUT_COUNT) return false;
     return s_boot_restored_on[idx];
 }
 
@@ -690,16 +866,16 @@ bool gpio_outputs_boot_grace_active(void)
 // ============================================
 bool gpio_outputs_diag_detach(int idx)
 {
-    if (idx < 0 || idx >= 3) return false;
+    if (idx < 0 || idx >= GPIO_OUT_COUNT) return false;
     if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (!s_present[idx]) {                   // удалённый канал: пин и так свободен
+    if (!s_present[idx]) {                   // удалённый канал / пин у 1-Wire: пин не наш
         if (s_lock) xSemaphoreGive(s_lock);
         return false;
     }
     s_diag_busy[idx] = true;
     s_ramp[idx].active = false;              // фейд немедленно прекращаем
     if (s_mode[idx] == GPIO_OUT_MODE_PWM) {
-        ledc_stop(PWM_SPEED_MODE, PWM_CHANNEL[idx], 0);   // LEDC отпускает пад
+        ledc_stop(PWM_SPEED_MODE, (ledc_channel_t)idx, 0);   // LEDC отпускает пад
     }
     if (s_lock) xSemaphoreGive(s_lock);
     ESP_LOGI(TAG, "GPIO%d: самопроверка — пин освобождён от штатного управления", GPIO_OUT_PINS[idx]);
@@ -708,7 +884,7 @@ bool gpio_outputs_diag_detach(int idx)
 
 void gpio_outputs_diag_attach(int idx)
 {
-    if (idx < 0 || idx >= 3) return;
+    if (idx < 0 || idx >= GPIO_OUT_COUNT) return;
     if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
     s_diag_busy[idx] = false;
     if (s_present[idx]) {

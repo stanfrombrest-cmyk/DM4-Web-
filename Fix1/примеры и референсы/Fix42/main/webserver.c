@@ -707,6 +707,12 @@ static esp_err_t status_get_handler(httpd_req_t *req) {
     for (int i = 0; i < GPIO_OUT_COUNT; i++) {
         cJSON_AddItemToArray(gpio_pr, cJSON_CreateBool(gpio_outputs_present(i)));
     }
+    // Fix44: номера пинов выходов по индексам (для карточек «Выходы»):
+    // [13,14,21,47,48,17,40]; для idx 3..6 present=false = пин у 1-Wire
+    cJSON *gpio_pins = cJSON_AddArrayToObject(root, "gpio_pins");
+    for (int i = 0; i < GPIO_OUT_COUNT; i++) {
+        cJSON_AddItemToArray(gpio_pins, cJSON_CreateNumber(gpio_outputs_pin(i)));
+    }
     // Fix25: режимы и настройки ШИМ GPIO-выходов (для вкладки «Выходы»)
     cJSON *gpio_mode_arr = cJSON_AddArrayToObject(root, "gpio_mode");
     cJSON *gpio_freq_arr = cJSON_AddArrayToObject(root, "gpio_freq");
@@ -1786,7 +1792,14 @@ static esp_err_t gpio_post_handler(httpd_req_t *req) {
         if (err != ESP_OK) {
             cJSON_Delete(root);
             httpd_resp_set_type(req, "application/json");
-            httpd_resp_sendstr(req, "{\"status\":\"error\",\"error\":\"Не удалось применить настройки ШИМ\"}");
+            /* Fix44: понятная причина для пина, занятого 1-Wire (present=false) */
+            if (err == ESP_ERR_INVALID_STATE && gpio_outputs_is_shared(pin) && !gpio_outputs_present(pin)) {
+                httpd_resp_sendstr(req, "{\"status\":\"error\",\"error\":\"Пин занят шиной 1-Wire — сначала «Переделать в выход»\"}");
+            } else if (err == ESP_ERR_NO_MEM) {
+                httpd_resp_sendstr(req, "{\"status\":\"error\",\"error\":\"Не хватило LEDC-таймера: независимых частот ШИМ не больше 4\"}");
+            } else {
+                httpd_resp_sendstr(req, "{\"status\":\"error\",\"error\":\"Не удалось применить настройки ШИМ\"}");
+            }
             return ESP_OK;
         }
         /* Fix25: сменился режим — меняем сущность MQTT (switch <-> light) */

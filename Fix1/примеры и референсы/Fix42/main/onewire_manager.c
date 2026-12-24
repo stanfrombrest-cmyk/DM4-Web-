@@ -10,6 +10,7 @@
 // ============================================
 
 #include "onewire_manager.h"
+#include "gpio_outputs.h"    // Fix44: пин занят выходом? (переделка 1-Wire в выход)
 #include "onewire_bus.h"
 #include "ds18b20.h"
 #include "driver/gpio.h"
@@ -66,6 +67,8 @@ static void bus_scan_devices(int b)
     ob->dev_count = 0;
     memset(ob->temp_valid, 0, sizeof(ob->temp_valid));
 
+    if (!ob->bus) return;   // Fix44: шины может не быть (пин переделан в выход)
+
     onewire_device_iter_handle_t iter = NULL;
     if (onewire_new_device_iter(ob->bus, &iter) != ESP_OK) {
         ESP_LOGE(TAG, "bus %d: iterator create failed", b);
@@ -104,6 +107,36 @@ static void bus_scan_devices(int b)
 }
 
 // =============================================
+// Fix44: создание шины на GPIO (общий код init и bus_attach).
+// Возвращает true, если шина создана. Вызывается под s_lock.
+// =============================================
+static bool bus_create_locked(int b)
+{
+    ow_bus_t *ob = &s_ow[b];
+    if (ob->bus) return true;    // шина уже есть
+
+    onewire_bus_config_t bus_config = {
+        .bus_gpio_num = s_ow_gpio[b],
+        .flags = {
+            // подтяжка есть на плате; внутренняя включается как резерв
+            .en_pull_up = true,
+        }
+    };
+    onewire_bus_rmt_config_t rmt_config = {
+        .max_rx_bytes = 10,   // 1 байт ROM-команда + 8 байт адрес + 1 байт команды
+    };
+
+    esp_err_t err = onewire_new_bus_rmt(&bus_config, &rmt_config, &ob->bus);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "bus %d: onewire_new_bus_rmt on GPIO%d failed: %s",
+                 b, s_ow_gpio[b], esp_err_to_name(err));
+        ob->bus = NULL;
+        return false;
+    }
+    return true;
+}
+
+// =============================================
 // Обновление общего статуса (для web и MQTT)
 // =============================================
 static void update_status(void)
@@ -129,13 +162,20 @@ static void onewire_task(void *pv)
         if (s_rescan_req) {
             s_rescan_req = false;
             ESP_LOGI(TAG, "Rescan requested from web");
+            /* Fix44: шины могут закрываться/открываться на ходу — доступ
+               под локом (bus_detach удаляет дескрипторы датчиков) */
+            xSemaphoreTake(s_lock, portMAX_DELAY);
             for (int b = 0; b < OW_BUS_COUNT; b++) {
                 if (s_ow[b].bus) bus_scan_devices(b);
             }
+            xSemaphoreGive(s_lock);
         }
 
         // Запуск преобразования на всех шинах с датчиками
+        /* Fix44: доступ к дескрипторам шин под локом (bus_detach/bus_attach
+           с веб-потока могут закрыть шину прямо между проверкой и вызовом) */
         bool any = false;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
         for (int b = 0; b < OW_BUS_COUNT; b++) {
             if (s_ow[b].bus && s_ow[b].dev_count > 0) {
                 if (ds18b20_trigger_temperature_conversion_for_all(s_ow[b].bus) == ESP_OK) {
@@ -143,6 +183,7 @@ static void onewire_task(void *pv)
                 }
             }
         }
+        xSemaphoreGive(s_lock);
 
         if (any) {
             vTaskDelay(pdMS_TO_TICKS(OW_CONVERT_WAIT_MS));
@@ -193,24 +234,15 @@ void onewire_manager_init(void)
     memset(s_ow, 0, sizeof(s_ow));
 
     for (int b = 0; b < OW_BUS_COUNT; b++) {
-        onewire_bus_config_t bus_config = {
-            .bus_gpio_num = s_ow_gpio[b],
-            .flags = {
-                // подтяжка есть на плате; внутренняя включается как резерв
-                .en_pull_up = true,
-            }
-        };
-        onewire_bus_rmt_config_t rmt_config = {
-            .max_rx_bytes = 10,   // 1 байт ROM-команда + 8 байт адрес + 1 байт команды
-        };
-
-        esp_err_t err = onewire_new_bus_rmt(&bus_config, &rmt_config, &s_ow[b].bus);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "bus %d: onewire_new_bus_rmt on GPIO%d failed: %s",
-                     b, s_ow_gpio[b], esp_err_to_name(err));
+        /* Fix44: пин переделен в выход (вкладка «Выходы», gpio_outputs_init
+           уже отработал в main.c раньше) — шину на пине НЕ создаём */
+        if (gpio_outputs_pin_is_output_gpio((int)s_ow_gpio[b])) {
+            ESP_LOGW(TAG, "bus %d (GPIO%d) пропущена: пин переделен в выход (вкладка «Выходы»)",
+                     b, s_ow_gpio[b]);
             s_ow[b].bus = NULL;
             continue;
         }
+        if (!bus_create_locked(b)) continue;
         bus_scan_devices(b);
     }
 
@@ -233,6 +265,68 @@ bool onewire_manager_is_running(void)
 void onewire_manager_rescan(void)
 {
     if (s_running) s_rescan_req = true;
+}
+
+// =============================================
+// Fix44: закрыть шину (пин отдаётся GPIO-выходу).
+// Дескрипторы датчиков удаляются ДО удаления шины; всё под локом —
+// задача опроса не сможет тронуть шину посреди удаления.
+// =============================================
+void onewire_manager_bus_detach(int bus)
+{
+    if (bus < 0 || bus >= OW_BUS_COUNT) return;
+    if (!s_running || s_lock == NULL) return;    // модуль выключен — шин нет
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    ow_bus_t *ob = &s_ow[bus];
+    if (!ob->bus) {
+        xSemaphoreGive(s_lock);
+        return;                                   // шины и так нет
+    }
+    for (int d = 0; d < ob->dev_count; d++) {
+        if (ob->dev[d]) {
+            ds18b20_del_device(ob->dev[d]);
+            ob->dev[d] = NULL;
+        }
+    }
+    ob->dev_count = 0;
+    memset(ob->temp_valid, 0, sizeof(ob->temp_valid));
+    onewire_bus_del(ob->bus);
+    ob->bus = NULL;
+    xSemaphoreGive(s_lock);
+
+    update_status();
+    ESP_LOGW(TAG, "bus %d (GPIO%d): шина ЗАКРЫТА — пин переделен в выход (вкладка «Выходы»)",
+             bus, s_ow_gpio[bus]);
+}
+
+// =============================================
+// Fix44: открыть шину заново (пин возвращён 1-Wire).
+// =============================================
+void onewire_manager_bus_attach(int bus)
+{
+    if (bus < 0 || bus >= OW_BUS_COUNT) return;
+    if (!s_running || s_lock == NULL) {
+        ESP_LOGI(TAG, "bus %d (GPIO%d): модуль 1-WIRE выключен — шина не открывается "
+                      "(пин свободен; включите модуль на Настройках)", bus, s_ow_gpio[bus]);
+        return;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    ow_bus_t *ob = &s_ow[bus];
+    if (ob->bus) {
+        xSemaphoreGive(s_lock);
+        return;                                   // шина уже работает
+    }
+    bool ok = bus_create_locked(bus);
+    if (ok) bus_scan_devices(bus);
+    xSemaphoreGive(s_lock);
+
+    if (ok) {
+        ESP_LOGI(TAG, "bus %d (GPIO%d): шина ОТКРЫТА заново, поиск датчиков завершён",
+                 bus, s_ow_gpio[bus]);
+        update_status();
+    }
 }
 
 int onewire_manager_get_gpio(int bus)
