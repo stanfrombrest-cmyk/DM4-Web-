@@ -71,6 +71,7 @@
 #include "mdns_manager.h"    // <-- Fix11: mDNS (вкладка "mDNS", поиск устройств)
 #include "net_sync.h"        // <-- Fix11: сетевые объекты (обмен между устройствами)
 #include "time_manager.h"    // <-- Fix24: время (NTP / RTC DS3231), /api/time
+#include "notify_manager.h"  // <-- Fix45: оповещения Telegram (/api/notify)
 
 static const char *TAG = "WEBSERVER";
 static httpd_handle_t server = NULL;
@@ -4560,6 +4561,191 @@ static esp_err_t net_publish_post_handler(httpd_req_t *req) {
 }
 
 // ============================================
+// Fix45: ОПОВЕЩЕНИЯ (Telegram) — GET /api/notify,
+// POST /api/notify (настройки и/или правила), POST /api/notify/test.
+// ============================================
+static esp_err_t notify_api_get_handler(httpd_req_t *req) {
+    ESP_LOGD(TAG, ">>> GET %s", req->uri);
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+
+    bool en = false;
+    char tok[NTF_TOKEN_MAX] = "", cid[NTF_CHAT_MAX] = "";
+    notify_manager_get_config(&en, tok, sizeof(tok), cid, sizeof(cid));
+    cJSON_AddBoolToObject(root, "enabled", en);
+    cJSON_AddStringToObject(root, "token", tok);
+    cJSON_AddStringToObject(root, "chat", cid);
+
+    cJSON *rules = cJSON_AddArrayToObject(root, "rules");
+    int n = notify_manager_rule_count();
+    for (int i = 0; i < n; i++) {
+        ntf_rule_t r;
+        if (!notify_manager_get_rule(i, &r)) break;
+        cJSON *jr = cJSON_CreateObject();
+        cJSON_AddBoolToObject(jr, "enabled", r.enabled);
+        cJSON_AddNumberToObject(jr, "src", r.src);
+        cJSON_AddNumberToObject(jr, "idx", r.idx);
+        cJSON_AddNumberToObject(jr, "bus", r.bus);
+        cJSON_AddNumberToObject(jr, "dev", r.dev);
+        cJSON_AddStringToObject(jr, "net_id", r.net_id);
+        cJSON_AddNumberToObject(jr, "cond", r.cond);
+        cJSON_AddNumberToObject(jr, "thr", (double)r.thr);
+        cJSON_AddNumberToObject(jr, "hys", (double)r.hys);
+        cJSON_AddNumberToObject(jr, "repeat_min", r.repeat_min);
+        cJSON_AddStringToObject(jr, "text", r.text);
+        cJSON_AddBoolToObject(jr, "act", notify_manager_rule_active(i));
+        cJSON_AddItemToArray(rules, jr);
+    }
+
+    // имена и единицы источников (для выпадающих списков и описаний)
+    cJSON *ain = cJSON_AddArrayToObject(root, "ain");
+    for (int i = 0; i < AI_COUNT; i++) {
+        char nm[AIN_NAME_MAX_LEN];
+        modules_ain_name_get(i, nm, sizeof(nm));
+        ai_config_t ac;
+        analog_input_get_config(i, &ac);
+        cJSON *ja = cJSON_CreateObject();
+        cJSON_AddStringToObject(ja, "name", nm);
+        cJSON_AddStringToObject(ja, "unit", analog_input_unit(ac.mode));
+        cJSON_AddNumberToObject(ja, "mode", ac.mode);
+        cJSON_AddItemToArray(ain, ja);
+    }
+    cJSON *btn = cJSON_AddArrayToObject(root, "btn");
+    for (int i = 0; i < BTN_COUNT; i++) {
+        char nm[BTN_NAME_MAX_LEN];
+        button_manager_get_name(i, nm, sizeof(nm));
+        cJSON_AddItemToArray(btn, cJSON_CreateString(nm));
+    }
+
+    // последний результат отправки
+    bool lv = false, ok = false;
+    int http = 0;
+    char st[96] = "";
+    notify_manager_get_last(&lv, &ok, &http, st, sizeof(st));
+    if (lv) {
+        cJSON_AddBoolToObject(root, "last_ok", ok);
+        cJSON_AddNumberToObject(root, "last_http", http);
+        cJSON_AddStringToObject(root, "last_status", st);
+    }
+
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!out) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, out, strlen(out));
+    free(out);
+    return ESP_OK;
+}
+
+static esp_err_t notify_api_post_handler(httpd_req_t *req) {
+    ESP_LOGI(TAG, ">>> POST %s", req->uri);
+
+    // тело может быть крупным (до 10 правил с текстами) — читаем по content_len
+    int clen = (int)req->content_len;
+    if (clen <= 0 || clen > 8192) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad length");
+        return ESP_FAIL;
+    }
+    char *buf = malloc(clen + 1);
+    if (!buf) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    int total = 0;
+    while (total < clen) {
+        int r = httpd_req_recv(req, buf + total, clen - total);
+        if (r <= 0) break;
+        total += r;
+    }
+    buf[total] = '\0';
+
+    cJSON *root = cJSON_Parse(buf);
+    free(buf);
+    if (!root) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+        return ESP_FAIL;
+    }
+
+    cJSON *en_j   = cJSON_GetObjectItem(root, "enabled");
+    cJSON *tok_j  = cJSON_GetObjectItem(root, "token");
+    cJSON *chat_j = cJSON_GetObjectItem(root, "chat");
+    cJSON *rules_j = cJSON_GetObjectItem(root, "rules");
+
+    if (cJSON_IsBool(en_j) || cJSON_IsString(tok_j) || cJSON_IsString(chat_j)) {
+        bool en = cJSON_IsBool(en_j) ? cJSON_IsTrue(en_j) : false;
+        // при смене только токена/чата включение берём из текущего конфига
+        bool cur_en = false;
+        char cur_tok[NTF_TOKEN_MAX], cur_cid[NTF_CHAT_MAX];
+        notify_manager_get_config(&cur_en, cur_tok, sizeof(cur_tok), cur_cid, sizeof(cur_cid));
+        if (!cJSON_IsBool(en_j)) en = cur_en;
+        const char *tok = cJSON_IsString(tok_j) && tok_j->valuestring ? tok_j->valuestring : cur_tok;
+        const char *cid = cJSON_IsString(chat_j) && chat_j->valuestring ? chat_j->valuestring : cur_cid;
+        if (strlen(tok) >= NTF_TOKEN_MAX || strlen(cid) >= NTF_CHAT_MAX) {
+            cJSON_Delete(root);
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Token/Chat too long");
+            return ESP_FAIL;
+        }
+        notify_manager_set_config(en, tok, cid);
+    }
+
+    if (rules_j && cJSON_IsArray(rules_j)) {
+        int n = cJSON_GetArraySize(rules_j);
+        if (n > NTF_MAX_RULES) n = NTF_MAX_RULES;
+        ntf_rule_t rs[NTF_MAX_RULES];
+        memset(rs, 0, sizeof(rs));
+        int cnt = 0;
+        cJSON *it = NULL;
+        cJSON_ArrayForEach(it, rules_j) {
+            if (!cJSON_IsObject(it) || cnt >= n) break;
+            ntf_rule_t *r = &rs[cnt];
+            cJSON *f;
+            f = cJSON_GetObjectItem(it, "enabled");    if (f && cJSON_IsBool(f))   r->enabled = cJSON_IsTrue(f);
+            f = cJSON_GetObjectItem(it, "src");        if (f && cJSON_IsNumber(f)) r->src = (uint8_t)f->valueint;
+            f = cJSON_GetObjectItem(it, "idx");        if (f && cJSON_IsNumber(f)) r->idx = (uint8_t)f->valueint;
+            f = cJSON_GetObjectItem(it, "bus");        if (f && cJSON_IsNumber(f)) r->bus = (uint8_t)f->valueint;
+            f = cJSON_GetObjectItem(it, "dev");        if (f && cJSON_IsNumber(f)) r->dev = (uint8_t)f->valueint;
+            f = cJSON_GetObjectItem(it, "net_id");     if (f && cJSON_IsString(f) && f->valuestring) {
+                                                           strncpy(r->net_id, f->valuestring, sizeof(r->net_id) - 1);
+                                                       }
+            f = cJSON_GetObjectItem(it, "cond");       if (f && cJSON_IsNumber(f)) r->cond = (uint8_t)f->valueint;
+            f = cJSON_GetObjectItem(it, "thr");        if (f && cJSON_IsNumber(f)) r->thr = (float)f->valuedouble;
+            f = cJSON_GetObjectItem(it, "hys");        if (f && cJSON_IsNumber(f)) r->hys = (float)f->valuedouble;
+            f = cJSON_GetObjectItem(it, "repeat_min"); if (f && cJSON_IsNumber(f)) r->repeat_min = (uint16_t)f->valueint;
+            f = cJSON_GetObjectItem(it, "text");       if (f && cJSON_IsString(f) && f->valuestring) {
+                                                           strncpy(r->text, f->valuestring, sizeof(r->text) - 1);
+                                                       }
+            if (r->hys <= 0.0f) r->hys = 0.2f;
+            cnt++;
+        }
+        notify_manager_set_rules(rs, cnt);
+    }
+
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
+    return ESP_OK;
+}
+
+static esp_err_t notify_test_post_handler(httpd_req_t *req) {
+    ESP_LOGI(TAG, ">>> POST %s", req->uri);
+    bool ok = notify_manager_send_test();
+    httpd_resp_set_type(req, "application/json");
+    if (ok) {
+        httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
+    } else {
+        httpd_resp_sendstr(req, "{\"status\":\"error\",\"error\":\"Задайте Bot Token и Chat ID\"}");
+    }
+    return ESP_OK;
+}
+
+// ============================================
 // CORS
 // ============================================
 static esp_err_t options_handler(httpd_req_t *req) {
@@ -4817,7 +5003,7 @@ void webserver_start(void) {
     //         «no slots left»: 2 последних handler'а не регистрировались),
     //         + 3 слота под /api/autoblock (GET/POST/DELETE).
     // Fix28: обработчиков 73 (+ /api/net/toggle) — лимит 80 сохранён.
-    config.max_uri_handlers = 80;
+    config.max_uri_handlers = 90;
     config.stack_size = 8192;
     config.core_id = 0;
 
@@ -4939,6 +5125,11 @@ void webserver_start(void) {
     // Fix24: время устройства — NTP-сервер / RTC DS3231 / часовой пояс
     reg(server, "/api/time",                HTTP_GET,   time_api_get_handler, NULL);
     reg(server, "/api/time",                HTTP_POST,  time_api_post_handler, NULL);
+
+    // Fix45: оповещения (Telegram)
+    reg(server, "/api/notify",              HTTP_GET,   notify_api_get_handler, NULL);
+    reg(server, "/api/notify",              HTTP_POST,  notify_api_post_handler, NULL);
+    reg(server, "/api/notify/test",         HTTP_POST,  notify_test_post_handler, NULL);
 
     reg(server, "/*",                       HTTP_OPTIONS, options_handler, NULL);
 

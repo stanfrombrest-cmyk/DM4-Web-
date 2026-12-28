@@ -35,6 +35,7 @@
 #include "net_sync.h"           // <-- Fix11: сетевые объекты (обмен между устройствами)
 #include "ap_portal.h"          // <-- Fix16: аварийный AP-портал по кнопке DL (GPIO0)
 #include "time_manager.h"       // <-- Fix24: время (NTP / RTC DS3231), метки сохранений, триггер «Время»
+#include "notify_manager.h"     // <-- Fix45: оповещения Telegram (вкладка «Оповещения»)
 
 static const char *TAG = "DM4_MAIN";
 
@@ -290,6 +291,13 @@ void app_main(void)
     // приём объектов соседних устройств (mDNS + /api/net/objects).
     // После mdns_manager_init: нужны hostname и сервис _kincony._tcp.
     net_sync_init();
+
+    // Fix45: оповещения (Telegram) — загрузка настроек/правил из NVS,
+    // запуск задач оценки правил (раз в 1 с) и отправки (HTTPS Telegram).
+    // Оценка читает аналоговые входы, датчики 1-Wire, кнопки и сетевые
+    // объекты (включая соседей). После net_sync_init — нужны NET-объекты.
+    notify_manager_init(&g_dm4_status);
+
     webserver_boot_stage("Веб-сервер, mDNS, NET запущены");   // Fix34
 
     // 7. MQTT (Fix15: клиент создаётся ТОЛЬКО после того, как устройство

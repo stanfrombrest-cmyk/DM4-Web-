@@ -26,6 +26,7 @@ idf_component_register(
          "net_sync.c"               # <-- Fix11: сетевые объекты (обмен между устройствами)
          "ap_portal.c"              # <-- Fix16: аварийный AP-портал по кнопке DL (GPIO0)
          "time_manager.c"           # <-- Fix24: время NTP / RTC DS3231 (настройки, сохранения, автоматизация)
+         "notify_manager.c"         # <-- Fix45: оповещения Telegram (вкладка «Оповещения»)
     INCLUDE_DIRS "."
    REQUIRES
     esp_eth
@@ -44,6 +45,7 @@ idf_component_register(
     esp_driver_ledc          # <-- Fix25: ШИМ GPIO13/14/21 через LEDC (driver/ledc.h)
     esp_driver_tsens         # <-- Fix10: температура чипа ESP32-S3 (вкладка Log)
     esp_driver_rmt           # <-- Fix2: шина 1-Wire работает поверх RMT
+    esp-tls                  # <-- Fix45: TLS для Telegram (esp_crt_bundle)
     driver
     spi_flash
     espressif__w5500
