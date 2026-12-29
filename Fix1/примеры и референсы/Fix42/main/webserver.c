@@ -4573,12 +4573,13 @@ static esp_err_t notify_api_get_handler(httpd_req_t *req) {
         return ESP_FAIL;
     }
 
-    bool en = false;
+    bool en = false, nv = false;
     char tok[NTF_TOKEN_MAX] = "", cid[NTF_CHAT_MAX] = "";
-    notify_manager_get_config(&en, tok, sizeof(tok), cid, sizeof(cid));
+    notify_manager_get_config(&en, tok, sizeof(tok), cid, sizeof(cid), &nv);
     cJSON_AddBoolToObject(root, "enabled", en);
     cJSON_AddStringToObject(root, "token", tok);
     cJSON_AddStringToObject(root, "chat", cid);
+    cJSON_AddBoolToObject(root, "no_ssl_verify", nv);   // Fix47
 
     cJSON *rules = cJSON_AddArrayToObject(root, "rules");
     int n = notify_manager_rule_count();
@@ -4676,15 +4677,18 @@ static esp_err_t notify_api_post_handler(httpd_req_t *req) {
     cJSON *en_j   = cJSON_GetObjectItem(root, "enabled");
     cJSON *tok_j  = cJSON_GetObjectItem(root, "token");
     cJSON *chat_j = cJSON_GetObjectItem(root, "chat");
+    cJSON *nv_j   = cJSON_GetObjectItem(root, "no_ssl_verify");   // Fix47
     cJSON *rules_j = cJSON_GetObjectItem(root, "rules");
 
-    if (cJSON_IsBool(en_j) || cJSON_IsString(tok_j) || cJSON_IsString(chat_j)) {
+    if (cJSON_IsBool(en_j) || cJSON_IsString(tok_j) || cJSON_IsString(chat_j) ||
+        cJSON_IsBool(nv_j)) {
         bool en = cJSON_IsBool(en_j) ? cJSON_IsTrue(en_j) : false;
         // при смене только токена/чата включение берём из текущего конфига
-        bool cur_en = false;
+        bool cur_en = false, cur_nv = false;
         char cur_tok[NTF_TOKEN_MAX], cur_cid[NTF_CHAT_MAX];
-        notify_manager_get_config(&cur_en, cur_tok, sizeof(cur_tok), cur_cid, sizeof(cur_cid));
+        notify_manager_get_config(&cur_en, cur_tok, sizeof(cur_tok), cur_cid, sizeof(cur_cid), &cur_nv);
         if (!cJSON_IsBool(en_j)) en = cur_en;
+        bool nv = cJSON_IsBool(nv_j) ? cJSON_IsTrue(nv_j) : cur_nv;
         const char *tok = cJSON_IsString(tok_j) && tok_j->valuestring ? tok_j->valuestring : cur_tok;
         const char *cid = cJSON_IsString(chat_j) && chat_j->valuestring ? chat_j->valuestring : cur_cid;
         if (strlen(tok) >= NTF_TOKEN_MAX || strlen(cid) >= NTF_CHAT_MAX) {
@@ -4692,7 +4696,14 @@ static esp_err_t notify_api_post_handler(httpd_req_t *req) {
             httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Token/Chat too long");
             return ESP_FAIL;
         }
-        notify_manager_set_config(en, tok, cid);
+        // Fix47: set_config чистит пробелы/переносы и проверяет Chat ID —
+        // при некорректном Chat ID настройки НЕ сохраняются, вернём ошибку
+        if (!notify_manager_set_config(en, tok, cid, nv)) {
+            cJSON_Delete(root);
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                                "Chat ID должен быть числом (для группы — со знаком минус)");
+            return ESP_FAIL;
+        }
     }
 
     if (rules_j && cJSON_IsArray(rules_j)) {

@@ -29,6 +29,14 @@
 // комплектом корневых сертификатов). Результат последней отправки
 // виден во вкладке «Оповещения» и в Log.
 //
+// Fix47: (1) при ошибке сети выполняется точная TLS-проба api.telegram.org
+// с захватом причины отказа (esp-tls/mbedtls/errno) — вердикт показывается
+// в статусе отправки и по кнопке «Диагностика сети»; (2) настройка
+// «Не проверять SSL-сертификат» (обход перехвата TLS на роутере/у
+// провайдера); (3) токен и Chat ID чистятся от пробелов/переносов при
+// сохранении, Chat ID проверяется на число; (4) одна автоматическая
+// повторная попытка при сетевом сбое.
+//
 // Оценка условий продолжается и без сети; при ошибке отправки попытка
 // повторяется не чаще раза в минуту (защита от заваливания TLS-рукопо-
 // жатиями при обрыве интернета).
@@ -86,9 +94,12 @@ typedef struct {
 void notify_manager_init(dm4_status_t *status);
 
 // --- Конфиг ---
+// Fix47: no_verify — «Не проверять SSL-сертификат»; set_config возвращает
+// false, если Chat ID не число (настройки НЕ сохраняются).
 bool notify_manager_get_config(bool *en, char *tok, size_t tok_len,
-                               char *cid, size_t cid_len);
-void notify_manager_set_config(bool en, const char *tok, const char *cid);
+                               char *cid, size_t cid_len, bool *no_verify);
+bool notify_manager_set_config(bool en, const char *tok, const char *cid,
+                               bool no_verify);
 
 // --- Правила (сохраняются целиком, 0..NTF_MAX_RULES) ---
 int  notify_manager_rule_count(void);

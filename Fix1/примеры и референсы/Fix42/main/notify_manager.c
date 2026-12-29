@@ -13,6 +13,8 @@
 #include "esp_system.h"      // Fix46: esp_get_free_heap_size (диагностика)
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
+#include "esp_tls.h"          // Fix47: точная TLS-проба с захватом причины ошибки
+#include "mbedtls/net_sockets.h"  // Fix47: MBEDTLS_ERR_NET_CONN_RESET
 #include "lwip/netdb.h"      // Fix46: getaddrinfo (диагностика DNS)
 #include "lwip/sockets.h"    // Fix46: TCP-проба 443 (диагностика)
 #include "nvs.h"
@@ -44,6 +46,7 @@ typedef struct {
 static bool s_en = false;
 static char s_tok[NTF_TOKEN_MAX] = "";
 static char s_cid[NTF_CHAT_MAX]  = "";
+static bool s_no_verify = false;   // Fix47: не проверять SSL-сертификат (обход перехвата TLS)
 
 // --- правила + их живое состояние ---
 static ntf_rule_t s_rules[NTF_MAX_RULES];
@@ -60,7 +63,7 @@ static QueueHandle_t s_queue = NULL;
 static bool     s_last_valid = false;
 static bool     s_last_ok = false;
 static int      s_last_http = 0;
-static char     s_last_status[160] = "";   // Fix46: длиннее — помещается описание ошибки Telegram
+static char     s_last_status[256] = "";   // Fix47: длиннее — помещается вердикт TLS-пробы
 
 static uint32_t uptime_s(void)
 {
@@ -77,6 +80,7 @@ static void nvs_save_config(void)
     nvs_set_u8(h, "en", s_en ? 1 : 0);
     nvs_set_str(h, "tok", s_tok);
     nvs_set_str(h, "cid", s_cid);
+    nvs_set_u8(h, "nv", s_no_verify ? 1 : 0);   // Fix47: без проверки сертификата
     nvs_commit(h);
     nvs_close(h);
 }
@@ -127,6 +131,9 @@ static void nvs_load_all(void)
     if (nvs_get_str(h, "tok", s_tok, &len) != ESP_OK) s_tok[0] = '\0';
     len = sizeof(s_cid);
     if (nvs_get_str(h, "cid", s_cid, &len) != ESP_OK) s_cid[0] = '\0';
+
+    uint8_t nv = 0;
+    if (nvs_get_u8(h, "nv", &nv) == ESP_OK) s_no_verify = (nv != 0);   // Fix47
 
     char *buf = NULL;
     size_t blen = 0;
@@ -183,8 +190,158 @@ static void ntf_set_last(bool ok, int http, const char *msg)
 }
 
 // =========================================================
+// Fix47: вспомогательные функции настроек и точной диагностики TLS.
+// =========================================================
+
+// убрать пробелы/табуляции/переводы строк по краям (частая ошибка при
+// вставке токена из мессенджера/файла)
+static void ntf_trim_inplace(char *s)
+{
+    if (!s || !*s) return;
+    char *p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    size_t len = strlen(p);
+    if (p != s) memmove(s, p, len + 1);
+    while (len && (s[len - 1] == ' ' || s[len - 1] == '\t' ||
+                   s[len - 1] == '\r' || s[len - 1] == '\n')) {
+        s[--len] = '\0';
+    }
+}
+
+// Chat ID должен быть числом (для групп — со знаком минус)
+static bool ntf_chat_valid(const char *s)
+{
+    if (!s || !*s) return false;
+    size_t i = (s[0] == '-') ? 1 : 0;
+    if (!s[i]) return false;
+    for (; s[i]; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+    }
+    return true;
+}
+
+// человекочитаемая причина по кодам esp-tls / mbedtls / errno.
+// esp-tls захватывает -ret (ПОЛОЖИТЕЛЬНЫЙ код mbedtls) — учитываем оба знака.
+static void ntf_tls_reason(int esp_code, int mb_err, int eno, int cert_flags,
+                           char *out, size_t out_len)
+{
+    if (cert_flags & MBEDTLS_X509_BADCERT_NOT_TRUSTED) {
+        snprintf(out, out_len,
+                 "TLS-рукопожатие: сертификат сервера ОТКЛОНЁН — не нашёл доверенный "
+                 "корневой CA. Так бывает при перехвате/фильтрации HTTPS на роутере "
+                 "(родительский контроль, «безопасный интернет») или у провайдера. "
+                 "Как последнее средство включите «Не проверять SSL-сертификат»");
+        return;
+    }
+    if (esp_code == ESP_ERR_MBEDTLS_SSL_HANDSHAKE_FAILED && mb_err) {
+        int a = (mb_err < 0) ? -mb_err : mb_err;   // esp-tls кладёт -ret (положительный)
+        if (a == (int)(-MBEDTLS_ERR_SSL_CONN_EOF) ||
+            a == (int)(-MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY)) {
+            snprintf(out, out_len,
+                     "TLS: соединение ЗАКРЫТО во время рукопожатия — типичный признак "
+                     "фильтрации/блокировки HTTPS на пути к api.telegram.org (роутер/провайдер)");
+            return;
+        }
+        if (a == (int)(-MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE)) {
+            snprintf(out, out_len,
+                     "TLS: сервер/фильтр ответил фатальным alert — рукопожатие отклонено "
+                     "(характерно для блокировки HTTPS)");
+            return;
+        }
+        if (a == (int)(-MBEDTLS_ERR_SSL_TIMEOUT)) {
+            snprintf(out, out_len, "TLS: таймаут рукопожатия — путь до Telegram крайне медленный или фильтруется");
+            return;
+        }
+        if (a == (int)(-MBEDTLS_ERR_SSL_ALLOC_FAILED)) {
+            snprintf(out, out_len, "TLS: не хватило памяти для рукопожатия — перезагрузите контроллер и повторите");
+            return;
+        }
+        if (a == (int)(-MBEDTLS_ERR_X509_CERT_VERIFY_FAILED)) {
+            snprintf(out, out_len,
+                     "TLS: сертификат сервера не прошёл проверку — возможен перехват HTTPS "
+                     "на роутере/у провайдера (см. «Не проверять SSL-сертификат»)");
+            return;
+        }
+        if (a == (int)(-MBEDTLS_ERR_NET_CONN_RESET)) {
+            snprintf(out, out_len, "TLS: TCP-соединение сброшено во время рукопожатия (фильтр/роутер)");
+            return;
+        }
+        snprintf(out, out_len, "TLS: рукопожатие не удалось, код mbedtls %d (esp=0x%x)", mb_err, esp_code);
+        return;
+    }
+    switch (esp_code) {
+    case ESP_ERR_ESP_TLS_CONNECTION_TIMEOUT:
+    case ESP_ERR_ESP_TLS_SERVER_HANDSHAKE_TIMEOUT:
+        snprintf(out, out_len,
+                 "TLS: таймаут рукопожатия — соединение установлено, но ответ не получен "
+                 "(медленная сеть или фильтрация HTTPS)");
+        return;
+    case ESP_ERR_ESP_TLS_TCP_CLOSED_FIN:
+        snprintf(out, out_len,
+                 "TLS: соединение закрыто во время рукопожатия — типичный признак фильтрации HTTPS");
+        return;
+    case ESP_ERR_ESP_TLS_FAILED_CONNECT_TO_HOST:
+        snprintf(out, out_len, "TLS-проба: TCP-соединение с api.telegram.org:443 не удалось (errno=%d %s)",
+                 eno, eno ? strerror(eno) : "");
+        return;
+    case ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME:
+        snprintf(out, out_len, "TLS-проба: DNS перестал разрешать api.telegram.org");
+        return;
+    case ESP_ERR_ESP_TLS_CANNOT_CREATE_SOCKET:
+        snprintf(out, out_len, "TLS-проба: не удалось создать сокет (не хватает ресурсов)");
+        return;
+    default:
+        break;
+    }
+    if (eno) {
+        snprintf(out, out_len, "TLS-проба: ошибка сети, errno=%d (%s)", eno, strerror(eno));
+        return;
+    }
+    snprintf(out, out_len, "TLS: ошибка соединения (esp=0x%x, mbedtls=%d, errno=%d)", esp_code, mb_err, eno);
+}
+
+// Fix47: TLS-проба api.telegram.org:443 с захватом ТОЧНОЙ причины отказа.
+// Ничего не отправляет; true — рукопожатие проходит, false — вердикт в out.
+static bool ntf_tls_probe(char *out, size_t out_len)
+{
+    esp_tls_t *tls = esp_tls_init();
+    if (!tls) {
+        snprintf(out, out_len, "TLS-проба: не хватило памяти под TLS-контекст");
+        return false;
+    }
+    esp_tls_cfg_t cfg = {
+        .timeout_ms = 15000,
+        .crt_bundle_attach = s_no_verify ? NULL : esp_crt_bundle_attach,
+    };
+    const char *host = "api.telegram.org";
+    int ret = esp_tls_conn_new_sync(host, (int)strlen(host), 443, &cfg, tls);
+    if (ret >= 0) {
+        esp_tls_conn_destroy(tls);
+        snprintf(out, out_len,
+                 "TLS-рукопожатие ПРОХОДИТ%s — сеть, время и сертификаты в порядке; "
+                 "сбой отправки был временным, повторите «Отправить тест»",
+                 s_no_verify ? " (без проверки сертификата)" : "");
+        return true;
+    }
+    esp_tls_error_handle_t eh = NULL;
+    int esp_code = 0, mb = 0, fl = 0, eno = 0;
+    if (esp_tls_get_error_handle(tls, &eh) == ESP_OK && eh) {
+        esp_tls_get_and_clear_error_type(eh, ESP_TLS_ERR_TYPE_MBEDTLS, &mb);
+        esp_tls_get_and_clear_error_type(eh, ESP_TLS_ERR_TYPE_MBEDTLS_CERT_FLAGS, &fl);
+        esp_tls_get_and_clear_error_type(eh, ESP_TLS_ERR_TYPE_SYSTEM, &eno);
+        esp_tls_get_and_clear_error_type(eh, ESP_TLS_ERR_TYPE_ESP, &esp_code);
+    }
+    esp_tls_conn_destroy(tls);
+    ntf_tls_reason(esp_code, mb, eno, fl, out, out_len);
+    ESP_LOGW(TAG, "TLS-проба: %s (esp=0x%x, mbedtls=%d, errno=%d, flags=0x%x)",
+             out, esp_code, mb, eno, fl);
+    return false;
+}
+
+// =========================================================
 // Fix46: ДИАГНОСТИКА ДОСТИЖИМОСТИ api.telegram.org.
-// Лестница: 1) DNS  ->  2) TCP-443  ->  3) вывод про TLS/время/память.
+// Лестница: 1) DNS -> 2) TCP-443 -> 3) время -> 4) TLS-рукопожатие с
+// ТОЧНОЙ причиной ошибки (esp-tls/mbedtls/errno).
 // Ничего не отправляет — только проверки; текст готов для UI и Log.
 // =========================================================
 static void ntf_diag_run(char *out, size_t out_len)
@@ -259,10 +416,12 @@ static void ntf_diag_run(char *out, size_t out_len)
                  "отклонит сертификат. Проверьте NTP и батарейку RTC DS3231. ОЗУ свободно %lu КБ",
                  ip, tmn.tm_mday, tmn.tm_mon + 1, year, (unsigned long)heap_kb);
     } else {
+        // 4) Fix47: точная TLS-проба с захватом причины (esp-tls/mbedtls/errno)
+        char tls_msg[224];
+        bool tls_ok = ntf_tls_probe(tls_msg, sizeof(tls_msg));
         snprintf(out, out_len,
-                 "DNS ок (%s), TCP-443 ок, время ок — сеть в порядке; сбой был на этапе "
-                 "TLS-квитирования (детали в Log; ОЗУ свободно %lu КБ)",
-                 ip, (unsigned long)heap_kb);
+                 "DNS ок (%s), TCP-443 ок, время ок (%02d.%02d.%04d, ОЗУ свободно %lu КБ). %s",
+                 ip, tmn.tm_mday, tmn.tm_mon + 1, year, (unsigned long)heap_kb, tls_msg);
     }
     ESP_LOGW(TAG, "Диагностика сети: %s", out);
 }
@@ -276,6 +435,9 @@ void notify_manager_net_diag(char *out, size_t out_len)
 // HTTPS POST api.telegram.org/bot<token>/sendMessage {"chat_id":..,"text":..}
 // возвращает 0 — доставлено (HTTP 200); != 0 — ошибка (http_code — ответ сервера).
 // Fix46: resp_out — сырой ответ сервера (для разбора описания ошибки).
+// Fix47: таймаут 20 с; проверка сертификата отключается настройкой;
+// при сетевом сбое — одна автоматическая повторная попытка (переводы рукопожатия
+// бывают разовыми, особенно при нестабильном интернете).
 static int ntf_http_send(const char *text, int *http_code,
                          char *resp_out, size_t resp_len)
 {
@@ -285,65 +447,68 @@ static int ntf_http_send(const char *text, int *http_code,
     char url[160];
     snprintf(url, sizeof(url), "https://api.telegram.org/bot%s/sendMessage", s_tok);
 
-    char chat_safe[NTF_CHAT_MAX + 8];
-    snprintf(chat_safe, sizeof(chat_safe), "%s", s_cid);
-
     cJSON *body = cJSON_CreateObject();
     if (!body) return -2;
-    cJSON_AddStringToObject(body, "chat_id", chat_safe);
+    cJSON_AddStringToObject(body, "chat_id", s_cid);
     cJSON_AddStringToObject(body, "text", text);
     char *payload = cJSON_PrintUnformatted(body);
     cJSON_Delete(body);
     if (!payload) return -2;
-
-    esp_http_client_config_t cfg = {
-        .url = url,
-        .method = HTTP_METHOD_POST,
-        .timeout_ms = 10000,
-        .buffer_size = 2048,
-        .buffer_size_tx = 2048,
-        // вшитый в IDF комплект корневых сертификатов (Mozilla CA bundle)
-        .crt_bundle_attach = esp_crt_bundle_attach,
-    };
-
-    esp_http_client_handle_t c = esp_http_client_init(&cfg);
-    if (!c) {
-        free(payload);
-        return -3;
-    }
-
-    esp_http_client_set_header(c, "Content-Type", "application/json");
     int plen = (int)strlen(payload);
-    esp_err_t err = esp_http_client_open(c, plen);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Соединение не установлено: %s", esp_err_to_name(err));
+
+    int rc = -4;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (attempt) vTaskDelay(pdMS_TO_TICKS(800));   // пауза перед повтором
+
+        esp_http_client_config_t cfg = {
+            .url = url,
+            .method = HTTP_METHOD_POST,
+            .timeout_ms = 20000,      // Fix47: запас на медленную сеть (было 10 с)
+            .buffer_size = 2048,
+            .buffer_size_tx = 2048,
+            // вшитый в IDF комплект корневых сертификатов (Mozilla CA bundle);
+            // «Не проверять SSL-сертификат» отключает проверку (обход перехвата TLS)
+            .crt_bundle_attach = s_no_verify ? NULL : esp_crt_bundle_attach,
+        };
+
+        esp_http_client_handle_t c = esp_http_client_init(&cfg);
+        if (!c) {
+            rc = -3;
+            continue;
+        }
+
+        esp_http_client_set_header(c, "Content-Type", "application/json");
+        esp_err_t err = esp_http_client_open(c, plen);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Соединение не установлено: %s", esp_err_to_name(err));
+            esp_http_client_cleanup(c);
+            rc = -4;   // сеть недоступна / DNS / TLS — будет повтор и точная диагностика
+            continue;
+        }
+        esp_http_client_write(c, payload, plen);
+        esp_http_client_fetch_headers(c);
+
+        char resp[256] = {0};
+        int total = 0;
+        while (total < (int)sizeof(resp) - 1) {
+            int r = esp_http_client_read(c, resp + total, sizeof(resp) - 1 - total);
+            if (r <= 0) break;
+            total += r;
+        }
+
+        int status = esp_http_client_get_status_code(c);
+        esp_http_client_close(c);
         esp_http_client_cleanup(c);
-        free(payload);
-        return -4;   // сеть недоступна / DNS / TLS (причину уточнит диагностика)
-    }
-    int written = esp_http_client_write(c, payload, plen);
-    (void)written;
-    esp_http_client_fetch_headers(c);
 
-    char resp[256] = {0};
-    int total = 0;
-    while (total < (int)sizeof(resp) - 1) {
-        int r = esp_http_client_read(c, resp + total, sizeof(resp) - 1 - total);
-        if (r <= 0) break;
-        total += r;
+        if (resp_out && resp_len) {
+            snprintf(resp_out, resp_len, "%s", resp);
+        }
+        *http_code = status;
+        rc = (status == 200) ? 0 : -5;
+        break;   // HTTP-ответ получен — повтор не нужен
     }
-
-    int status = esp_http_client_get_status_code(c);
-    esp_http_client_close(c);
-    esp_http_client_cleanup(c);
     free(payload);
-
-    if (resp_out && resp_len) {
-        snprintf(resp_out, resp_len, "%s", resp);
-    }
-
-    *http_code = status;
-    return (status == 200) ? 0 : -5;
+    return rc;
 }
 
 static void sender_task(void *pv)
@@ -395,8 +560,8 @@ static void sender_task(void *pv)
             ESP_LOGW(TAG, "Ошибка отправки: %s", st);
             ESP_LOGI(TAG, "Ответ Telegram: %.200s", resp);
         } else {
-            // Fix46: точная причина — DNS / TCP-443 / TLS / время
-            char diag[256];
+            // Fix46/Fix47: точная причина — DNS / TCP-443 / время / TLS-рукопожатие
+            char diag[320];
             ntf_diag_run(diag, sizeof(diag));
             ntf_set_last(false, 0, diag);
         }
@@ -559,31 +724,47 @@ void notify_manager_init(dm4_status_t *status)
         ESP_LOGE(TAG, "Не удалось создать задачу оценки правил");
     }
 
-    ESP_LOGI(TAG, "Оповещения: %s, правил %d (токен %s, chat %s)",
+    ESP_LOGI(TAG, "Оповещения: %s, правил %d (токен %s, chat %s%s)",
              s_en ? "включены" : "выключены", s_count,
-             s_tok[0] ? "задан" : "нет", s_cid[0] ? "задан" : "нет");
+             s_tok[0] ? "задан" : "нет", s_cid[0] ? "задан" : "нет",
+             s_no_verify ? ", без проверки сертификата" : "");
 }
 
 bool notify_manager_get_config(bool *en, char *tok, size_t tok_len,
-                               char *cid, size_t cid_len)
+                               char *cid, size_t cid_len, bool *no_verify)
 {
     if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
     if (en) *en = s_en;
     if (tok) { strncpy(tok, s_tok, tok_len - 1); tok[tok_len - 1] = '\0'; }
     if (cid) { strncpy(cid, s_cid, cid_len - 1); cid[cid_len - 1] = '\0'; }
+    if (no_verify) *no_verify = s_no_verify;
     if (s_lock) xSemaphoreGive(s_lock);
     return true;
 }
 
-void notify_manager_set_config(bool en, const char *tok, const char *cid)
+bool notify_manager_set_config(bool en, const char *tok, const char *cid, bool no_verify)
 {
+    // Fix47: чистим от пробелов/переносов по краям и проверяем Chat ID —
+    // Token и Chat ID часто вставляются с лишним пробелом/переводом строки
+    char t[NTF_TOKEN_MAX], ch[NTF_CHAT_MAX];
+    snprintf(t, sizeof(t), "%s", tok ? tok : "");
+    snprintf(ch, sizeof(ch), "%s", cid ? cid : "");
+    ntf_trim_inplace(t);
+    ntf_trim_inplace(ch);
+    if (ch[0] && !ntf_chat_valid(ch)) {
+        ESP_LOGW(TAG, "Chat ID некорректен: «%s» — должен быть числом (для групп — с минусом)", ch);
+        return false;   // настройки НЕ сохраняются — веб вернёт ошибку
+    }
     if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
     s_en = en;
-    if (tok) { strncpy(s_tok, tok, sizeof(s_tok) - 1); s_tok[sizeof(s_tok) - 1] = '\0'; }
-    if (cid) { strncpy(s_cid, cid, sizeof(s_cid) - 1); s_cid[sizeof(s_cid) - 1] = '\0'; }
+    snprintf(s_tok, sizeof(s_tok), "%s", t);
+    snprintf(s_cid, sizeof(s_cid), "%s", ch);
+    s_no_verify = no_verify;
     if (s_lock) xSemaphoreGive(s_lock);
     nvs_save_config();
-    ESP_LOGI(TAG, "Настройки оповещений сохранены (%s)", en ? "включены" : "выключены");
+    ESP_LOGI(TAG, "Настройки оповещений сохранены (%s%s)", en ? "включены" : "выключены",
+             s_no_verify ? ", без проверки сертификата" : "");
+    return true;
 }
 
 int notify_manager_rule_count(void)
