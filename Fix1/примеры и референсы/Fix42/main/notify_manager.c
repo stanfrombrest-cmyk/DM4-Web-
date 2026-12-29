@@ -10,13 +10,17 @@
 #include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_system.h"      // Fix46: esp_get_free_heap_size (диагностика)
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
+#include "lwip/netdb.h"      // Fix46: getaddrinfo (диагностика DNS)
+#include "lwip/sockets.h"    // Fix46: TCP-проба 443 (диагностика)
 #include "nvs.h"
 #include "cJSON.h"
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+#include <time.h>
 
 #include "analog_input.h"
 #include "button_manager.h"
@@ -56,7 +60,7 @@ static QueueHandle_t s_queue = NULL;
 static bool     s_last_valid = false;
 static bool     s_last_ok = false;
 static int      s_last_http = 0;
-static char     s_last_status[96] = "";
+static char     s_last_status[160] = "";   // Fix46: длиннее — помещается описание ошибки Telegram
 
 static uint32_t uptime_s(void)
 {
@@ -178,9 +182,102 @@ static void ntf_set_last(bool ok, int http, const char *msg)
     snprintf(s_last_status, sizeof(s_last_status), "%s", msg);
 }
 
+// =========================================================
+// Fix46: ДИАГНОСТИКА ДОСТИЖИМОСТИ api.telegram.org.
+// Лестница: 1) DNS  ->  2) TCP-443  ->  3) вывод про TLS/время/память.
+// Ничего не отправляет — только проверки; текст готов для UI и Log.
+// =========================================================
+static void ntf_diag_run(char *out, size_t out_len)
+{
+    char ip[24] = "?";
+    bool dns_ok = false, tcp_ok = false, time_ok = false;
+    int  tcp_err = 0;
+
+    // --- 1) DNS: разрешается ли имя ---
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo("api.telegram.org", "443", &hints, &res) == 0 && res) {
+        char *s = inet_ntoa(((struct sockaddr_in *)res->ai_addr)->sin_addr);
+        if (s) snprintf(ip, sizeof(ip), "%s", s);
+        dns_ok = true;
+    }
+
+    // --- 2) TCP: соединяется ли с 443 (неблокирующе, до 5 с) ---
+    if (dns_ok && res) {
+        int fd = lwip_socket(AF_INET, SOCK_STREAM, 0);
+        if (fd >= 0) {
+            int fl = lwip_fcntl(fd, F_GETFL, 0);
+            if (fl >= 0) lwip_fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+            int rc = lwip_connect(fd, res->ai_addr, res->ai_addrlen);
+            if (rc == 0) {
+                tcp_ok = true;
+            } else {
+                fd_set wset;
+                FD_ZERO(&wset);
+                FD_SET(fd, &wset);
+                struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+                if (lwip_select(fd + 1, NULL, &wset, NULL, &tv) > 0) {
+                    socklen_t slen = sizeof(tcp_err);
+                    lwip_getsockopt(fd, SOL_SOCKET, SO_ERROR, &tcp_err, &slen);
+                    tcp_ok = (tcp_err == 0);
+                } else {
+                    tcp_err = -1;   // таймаут соединения
+                }
+            }
+            lwip_close(fd);
+        }
+    }
+    if (res) freeaddrinfo(res);
+
+    // --- 3) время (для проверки TLS-сертификатов) ---
+    time_t now = time(NULL);
+    struct tm tmn;
+    localtime_r(&now, &tmn);
+    int year = tmn.tm_year + 1900;
+    time_ok  = (year >= 2024);
+
+    uint32_t heap_kb = (uint32_t)(esp_get_free_heap_size() / 1024);
+
+    // --- итог: конкретная причина для пользователя ---
+    if (!dns_ok) {
+        snprintf(out, out_len,
+                 "DNS не разрешает api.telegram.org — нет DNS-сервера или интернета "
+                 "(роутер не раздаёт DNS / нет выхода в WAN). ОЗУ свободно %lu КБ",
+                 (unsigned long)heap_kb);
+    } else if (!tcp_ok) {
+        snprintf(out, out_len,
+                 "DNS ок (IP %s), но TCP-443 не соединяется%s — нет выхода в интернет "
+                 "либо блокировка у роутера/провайдера. Проверьте на ПК той же сети, "
+                 "открывается ли https://api.telegram.org. ОЗУ свободно %lu КБ",
+                 ip, (tcp_err == -1 ? " (таймаут)" : ""), (unsigned long)heap_kb);
+    } else if (!time_ok) {
+        snprintf(out, out_len,
+                 "DNS ок (%s), TCP-443 ок, но время устройства %02d.%02d.%04d — TLS "
+                 "отклонит сертификат. Проверьте NTP и батарейку RTC DS3231. ОЗУ свободно %lu КБ",
+                 ip, tmn.tm_mday, tmn.tm_mon + 1, year, (unsigned long)heap_kb);
+    } else {
+        snprintf(out, out_len,
+                 "DNS ок (%s), TCP-443 ок, время ок — сеть в порядке; сбой был на этапе "
+                 "TLS-квитирования (детали в Log; ОЗУ свободно %lu КБ)",
+                 ip, (unsigned long)heap_kb);
+    }
+    ESP_LOGW(TAG, "Диагностика сети: %s", out);
+}
+
+// публичный доступ — кнопка «Диагностика сети» (POST /api/notify/diag)
+void notify_manager_net_diag(char *out, size_t out_len)
+{
+    ntf_diag_run(out, out_len);
+}
+
 // HTTPS POST api.telegram.org/bot<token>/sendMessage {"chat_id":..,"text":..}
-// возвращает 0 — доставлено (HTTP 200); != 0 — ошибка (http_code — ответ сервера)
-static int ntf_http_send(const char *text, int *http_code)
+// возвращает 0 — доставлено (HTTP 200); != 0 — ошибка (http_code — ответ сервера).
+// Fix46: resp_out — сырой ответ сервера (для разбора описания ошибки).
+static int ntf_http_send(const char *text, int *http_code,
+                         char *resp_out, size_t resp_len)
 {
     *http_code = 0;
     if (!s_tok[0] || !s_cid[0]) return -1;
@@ -219,9 +316,10 @@ static int ntf_http_send(const char *text, int *http_code)
     int plen = (int)strlen(payload);
     esp_err_t err = esp_http_client_open(c, plen);
     if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Соединение не установлено: %s", esp_err_to_name(err));
         esp_http_client_cleanup(c);
         free(payload);
-        return -4;   // сеть недоступна / DNS / TLS
+        return -4;   // сеть недоступна / DNS / TLS (причину уточнит диагностика)
     }
     int written = esp_http_client_write(c, payload, plen);
     (void)written;
@@ -240,6 +338,10 @@ static int ntf_http_send(const char *text, int *http_code)
     esp_http_client_cleanup(c);
     free(payload);
 
+    if (resp_out && resp_len) {
+        snprintf(resp_out, resp_len, "%s", resp);
+    }
+
     *http_code = status;
     return (status == 200) ? 0 : -5;
 }
@@ -255,18 +357,48 @@ static void sender_task(void *pv)
         }
 
         int http = 0;
-        int rc = ntf_http_send(msg.text, &http);
+        char resp[256] = {0};
+        int rc = ntf_http_send(msg.text, &http, resp, sizeof(resp));
         if (rc == 0) {
             ntf_set_last(true, http, "Telegram: HTTP 200, сообщение доставлено");
             ESP_LOGI(TAG, "Отправлено: %s", msg.text);
         } else if (rc == -5) {
-            char st[80];
-            snprintf(st, sizeof(st), "Telegram ответил HTTP %d — проверьте токен и Chat ID", http);
+            // Fix46: разбираем ответ Telegram — точная причина в UI
+            // ({"ok":false,"error_code":401,"description":"Unauthorized"} и т. п.)
+            char desc[80] = "";
+            cJSON *jr = cJSON_Parse(resp);
+            if (jr) {
+                cJSON *jd = cJSON_GetObjectItem(jr, "description");
+                if (jd && cJSON_IsString(jd) && jd->valuestring) {
+                    strncpy(desc, jd->valuestring, sizeof(desc) - 1);
+                }
+                cJSON_Delete(jr);
+            }
+            const char *hint = "";
+            if (http == 401 || strstr(desc, "Unauthorized")) {
+                hint = " — неверный Bot Token";
+            } else if (strstr(desc, "chat not found")) {
+                hint = " — неверный Chat ID";
+            } else if (strstr(desc, "can't initiate conversation") ||
+                       strstr(desc, "was blocked")) {
+                hint = " — сначала напишите боту любое сообщение (/start)";
+            } else if (http == 429 || strstr(desc, "Too Many Requests")) {
+                hint = " — слишком часто, подождите минуту";
+            }
+            char st[160];
+            if (desc[0]) {
+                snprintf(st, sizeof(st), "Telegram HTTP %d: %.70s%.70s", http, desc, hint);
+            } else {
+                snprintf(st, sizeof(st), "Telegram ответил HTTP %d — проверьте токен и Chat ID", http);
+            }
             ntf_set_last(false, http, st);
             ESP_LOGW(TAG, "Ошибка отправки: %s", st);
+            ESP_LOGI(TAG, "Ответ Telegram: %.200s", resp);
         } else {
-            ntf_set_last(false, 0, "Ошибка сети: нет выхода в интернет или DNS недоступен");
-            ESP_LOGW(TAG, "Ошибка отправки (сеть/TLS), rc=%d", rc);
+            // Fix46: точная причина — DNS / TCP-443 / TLS / время
+            char diag[256];
+            ntf_diag_run(diag, sizeof(diag));
+            ntf_set_last(false, 0, diag);
         }
     }
 }
@@ -419,7 +551,8 @@ void notify_manager_init(dm4_status_t *status)
         return;
     }
 
-    if (xTaskCreate(sender_task, "ntf_send", 10240, NULL, 4, NULL) != pdPASS) {
+    // Fix46: стек 12 КБ — запас для TLS-рукопожатия + диагностики сети
+    if (xTaskCreate(sender_task, "ntf_send", 12288, NULL, 4, NULL) != pdPASS) {
         ESP_LOGE(TAG, "Не удалось создать задачу отправки");
     }
     if (xTaskCreate(eval_task, "ntf_eval", 4096, NULL, 3, NULL) != pdPASS) {

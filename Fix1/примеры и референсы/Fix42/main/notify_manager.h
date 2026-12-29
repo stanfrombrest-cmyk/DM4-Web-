@@ -106,6 +106,11 @@ bool notify_manager_send_test(void);
 void notify_manager_get_last(bool *valid, bool *ok, int *http,
                              char *out, size_t out_len);
 
+// Fix46: диагностика достижимости api.telegram.org — DNS, TCP-443,
+// время устройства и память. Ничего не отправляет; текст готов для
+// показа (кнопка «Диагностика сети» и /api/notify/diag).
+void notify_manager_net_diag(char *out, size_t out_len);
+
 #ifdef __cplusplus
 }
 #endif

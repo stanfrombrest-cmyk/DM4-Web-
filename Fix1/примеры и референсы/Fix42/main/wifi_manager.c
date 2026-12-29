@@ -3,6 +3,7 @@
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
+#include "lwip/inet.h"   // Fix46: ipaddr_addr (резервный DNS)
 #include "nvs_flash.h"
 #include "nvs.h"
 #include <string.h>
@@ -100,6 +101,14 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         snprintf(ip_addr, sizeof(ip_addr), IPSTR, IP2STR(&event->ip_info.ip));
         ESP_LOGI(TAG, "Got IP: %s", ip_addr);
         wifi_connected = true;
+        // Fix46: резервный DNS 8.8.8.8 — основной остаётся от DHCP роутера;
+        // если у роутера DNS не работает, имена (api.telegram.org и т. п.)
+        // разрешаются через резервный сервер
+        esp_netif_dns_info_t fb;
+        memset(&fb, 0, sizeof(fb));
+        fb.ip.type = ESP_IPADDR_TYPE_V4;
+        fb.ip.u_addr.ip4.addr = ipaddr_addr("8.8.8.8");
+        esp_netif_set_dns_info(event->esp_netif, ESP_NETIF_DNS_FALLBACK, &fb);
     }
 }
 

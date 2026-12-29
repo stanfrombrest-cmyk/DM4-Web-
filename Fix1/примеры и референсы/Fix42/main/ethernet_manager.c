@@ -5,6 +5,7 @@
 #include "esp_eth.h"
 #include "esp_eth_driver.h"
 #include "esp_eth_netif_glue.h"
+#include "lwip/inet.h"   // Fix46: ipaddr_addr (резервный DNS)
 #include "driver/spi_master.h"
 #include "esp_eth_mac_w5500.h"
 #include "esp_eth_phy_w5500.h"
@@ -87,6 +88,12 @@ static void ethernet_event_handler(void *arg, esp_event_base_t event_base,
         snprintf(ethernet_ip, sizeof(ethernet_ip), IPSTR, IP2STR(&ip_info.ip));
         ESP_LOGI(TAG, "Ethernet Got IP: %s", ethernet_ip);
         ethernet_connected = true;
+        // Fix46: резервный DNS 8.8.8.8 (основной — от DHCP), см. wifi_manager.c
+        esp_netif_dns_info_t fb;
+        memset(&fb, 0, sizeof(fb));
+        fb.ip.type = ESP_IPADDR_TYPE_V4;
+        fb.ip.u_addr.ip4.addr = ipaddr_addr("8.8.8.8");
+        esp_netif_set_dns_info(event->esp_netif, ESP_NETIF_DNS_FALLBACK, &fb);
     }
 }
 

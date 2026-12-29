@@ -4624,7 +4624,7 @@ static esp_err_t notify_api_get_handler(httpd_req_t *req) {
     // последний результат отправки
     bool lv = false, ok = false;
     int http = 0;
-    char st[96] = "";
+    char st[192] = "";   // Fix46: длиннее — помещается описание ошибки Telegram
     notify_manager_get_last(&lv, &ok, &http, st, sizeof(st));
     if (lv) {
         cJSON_AddBoolToObject(root, "last_ok", ok);
@@ -4742,6 +4742,29 @@ static esp_err_t notify_test_post_handler(httpd_req_t *req) {
     } else {
         httpd_resp_sendstr(req, "{\"status\":\"error\",\"error\":\"Задайте Bot Token и Chat ID\"}");
     }
+    return ESP_OK;
+}
+
+// Fix46: ручная диагностика сети до api.telegram.org (кнопка во вкладке)
+static esp_err_t notify_diag_get_handler(httpd_req_t *req) {
+    ESP_LOGI(TAG, ">>> GET %s", req->uri);
+    char res[320];
+    notify_manager_net_diag(res, sizeof(res));
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    cJSON_AddStringToObject(root, "result", res);
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!out) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, out, strlen(out));
+    free(out);
     return ESP_OK;
 }
 
@@ -5130,6 +5153,7 @@ void webserver_start(void) {
     reg(server, "/api/notify",              HTTP_GET,   notify_api_get_handler, NULL);
     reg(server, "/api/notify",              HTTP_POST,  notify_api_post_handler, NULL);
     reg(server, "/api/notify/test",         HTTP_POST,  notify_test_post_handler, NULL);
+    reg(server, "/api/notify/diag",         HTTP_GET,   notify_diag_get_handler, NULL);   // Fix46
 
     reg(server, "/*",                       HTTP_OPTIONS, options_handler, NULL);
 
